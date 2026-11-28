@@ -64,25 +64,38 @@ function createObjectives({ records, projects, jobs, jobView, owner }) {
   });
 
   router.post("/:id/criteria/:criterionId/review", async (req, res) => {
-    const { decision, evidence, revision } = req.body || {};
+    const { decision, evidence, revision, qaJobId } = req.body || {};
     const { id, criterionId } = req.params;
     if (!idPattern.test(id) || !idPattern.test(criterionId) ||
         !["accepted", "rejected"].includes(decision) || !nonempty(evidence, 1200) ||
-        !Number.isSafeInteger(revision) || revision < 0) {
+        !Number.isSafeInteger(revision) || revision < 0 ||
+        (qaJobId !== undefined && (typeof qaJobId !== "string" || !idPattern.test(qaJobId)))) {
       return res.status(400).json({ message: "Provide an acceptance decision and its evidence." });
     }
     const filter = { _id: id, ownerId: owner(), status: "active", revision };
+    if (qaJobId) {
+      filter["autonomousDelivery.qaJobId"] = qaJobId;
+      filter["autonomousDelivery.objectiveRevision"] = revision;
+      filter["autonomousMigration.ownerAcceptance"] = true;
+    }
     const objective = await records().findOne(filter);
     if (!objective?.criteria.some((criterion) => criterion.id === criterionId)) {
       return res.status(409).json({ message: "The objective or criterion changed. Reload the latest record." });
     }
+    if (objective.autonomousMigration?.ownerAcceptance && !qaJobId) {
+      return res.status(409).json({ message: "Review the current independently verified delivery in Approvals." });
+    }
     const now = new Date();
-    const review = { decision, evidence: evidence.trim(), at: now };
+    const review = { decision, evidence: evidence.trim(), at: now, ...(qaJobId ? { qaJobId } : {}) };
     const criteria = objective.criteria.map((criterion) =>
       criterion.id === criterionId ? { ...criterion, review } : criterion);
     const complete = criteria.every((criterion) => criterion.review?.decision === "accepted");
+    const updates = { criteria, updatedAt: now, ...(complete ? { status: "completed", completedAt: now } : {}) };
+    if (qaJobId && decision === "accepted" && !complete) {
+      updates["autonomousDelivery.objectiveRevision"] = revision + 1;
+    }
     const saved = await records().updateOne(filter, {
-      $set: { criteria, updatedAt: now, ...(complete ? { status: "completed", completedAt: now } : {}) },
+      $set: updates,
       $push: { reviewHistory: { criterionId, ...review } },
       $inc: { revision: 1 },
     });

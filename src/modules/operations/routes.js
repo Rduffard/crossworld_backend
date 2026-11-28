@@ -21,7 +21,7 @@ const { createReferences } = require("./references");
 const { resolveAssignment, assignmentFields } = require("./assignments");
 const { employeeContext } = require("./employee-context");
 const { createStudioActions, operationsReviewId } = require("./studio-actions");
-const { createObjectiveRuns, precedingResult, responseMarker } = require("./objective-runs");
+const { createObjectiveRuns, precedingResult, resultExcerpt, responseMarker } = require("./objective-runs");
 const { reconcileParentContinuations } = require("./parent-continuation");
 const { createExecutiveService } = require("./executive-service");
 const { autonomousClaimFilter, autonomousScope, discardStoppedWork, migrateEndurance, operatingMode, operatingModes,
@@ -1036,12 +1036,24 @@ function createRouter({
     });
   });
   router.get("/approvals/autonomous-deliveries", async (_req, res) => {
+    const ownerId = owner();
     const pending = await objectives().find({
-      ownerId: owner(), status: "active", "autonomousMigration.ownerAcceptance": true,
+      ownerId, status: "active", "autonomousMigration.ownerAcceptance": true,
       "autonomousDelivery.verifiedAt": { $type: "date" },
       $expr: { $eq: ["$autonomousDelivery.objectiveRevision", "$revision"] },
-    }, { projection: { title: 1, autonomousDelivery: 1 } }).sort({ "autonomousDelivery.verifiedAt": -1 }).limit(20).toArray();
-    res.json(pending);
+    }, { projection: { title: 1, criteria: 1, revision: 1, autonomousDelivery: 1 } })
+      .sort({ "autonomousDelivery.verifiedAt": -1 }).limit(20).toArray();
+    if (!pending.length) return res.json([]);
+    const reviews = await jobs().find({
+      ownerId, status: "completed", _id: { $in: pending.map(delivery => delivery.autonomousDelivery.qaJobId) },
+    }, { projection: { objectiveId: 1, eventCount: 1, events: 1, status: 1, workerRole: 1 } }).toArray();
+    const reviewsById = new Map(reviews.map(review => [review._id, review]));
+    res.json(await Promise.all(pending.map(async delivery => {
+      const review = reviewsById.get(delivery.autonomousDelivery.qaJobId);
+      const evidence = review?.objectiveId === delivery._id &&
+        await resultExcerpt(review, eventBatches(), { limit: 8000 });
+      return { ...delivery, qaEvidence: evidence?.response || "" };
+    })));
   });
   router.patch("/approvals/policy", async (req, res) => {
     const status = await governance.configure(owner(), req.body?.revision, req.body?.modes, req.body?.toolModes);

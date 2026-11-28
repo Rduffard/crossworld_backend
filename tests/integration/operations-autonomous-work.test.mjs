@@ -19,6 +19,8 @@ test("Run admits mission-free implementation and independent QA, with bounded re
   const token = hostId + "." + "a".repeat(64);
   const projectId = randomUUID();
   const objectiveId = randomUUID();
+  const firstCriterion = randomUUID();
+  const secondCriterion = randomUUID();
   const firstMate = randomUUID();
   const workforce = db.collection("operations_workforce");
   const jobs = db.collection("operations_jobs");
@@ -31,7 +33,8 @@ test("Run admits mission-free implementation and independent QA, with bounded re
   await workforce.insertMany([{ ...employee("first-mate"), _id: actor.id }, lead, engineer, reviewer]);
   await db.collection("operations_projects").insertOne({ _id: projectId, ownerId, status: "active", workspace: "development", revision: 0 });
   await objectives.insertOne({ _id: objectiveId, projectId, ownerId, status: "active", revision: 0, title: "Fixture deliverable",
-    priority: "high", criteria: [{ text: "Verify the fixture" }] });
+    priority: "high", autonomousMigration: { ownerAcceptance: true },
+    criteria: [{ id: firstCriterion, text: "Verify the fixture" }, { id: secondCriterion, text: "Confirm evidence" }] });
   await db.collection("operations_hosts").insertOne({ _id: hostId, ownerId, instance, lastSeen: new Date(), revokedAt: null,
     profiles: ["read-only", "development"], efforts: ["low"], boundedCorrections: true, backgroundReviews: true,
     digest: createHash("sha256").update(token).digest("hex") });
@@ -47,7 +50,7 @@ test("Run admits mission-free implementation and independent QA, with bounded re
       method, headers: { "content-type": "application/json", authorization: "Bearer " + token },
       body: JSON.stringify(path.startsWith("/worker/") ? { instance, ...fields } : fields),
     });
-    const body = await response.json();
+    const body = response.status === 204 ? null : await response.json();
     assert.equal(response.status, expected, JSON.stringify(body));
     return body;
   }
@@ -92,6 +95,8 @@ test("Run admits mission-free implementation and independent QA, with bounded re
     events: [{ view: "response", text: "Fixture has a reproducible defect\nQA_VERDICT: FAIL" }] });
   await router.reconcileOperations();
   assert.equal((await objectives.findOne({ _id: objectiveId })).autonomousDelivery, undefined);
+  const approvals = () => send("/approvals/autonomous-deliveries", "GET");
+  assert.deepEqual(await approvals(), []);
   const reactivateFirstMate = () => jobs.updateOne({ _id: firstMate }, { $set: { status: "running", activeHost: hostId,
     leaseUntil: new Date(Date.now() + 60_000) } });
   await reactivateFirstMate();
@@ -108,6 +113,22 @@ test("Run admits mission-free implementation and independent QA, with bounded re
     events: [{ view: "response", text: "Fixture checked independently\nQA_VERDICT: PASS" }] });
   await router.reconcileOperations();
   assert.equal((await objectives.findOne({ _id: objectiveId })).autonomousDelivery.qaJobId, retest.assignmentId);
+  const [delivery] = await approvals();
+  assert.equal(delivery._id, objectiveId);
+  assert.equal(delivery.autonomousDelivery.sourceJobId, correction.assignmentId);
+  assert.match(delivery.qaEvidence, /Fixture checked independently/);
+  const decision = { decision: "accepted", evidence: "Fixture receipt", revision: 0 };
+  const accept = (criterion, fields, status) =>
+    send(`/objectives/${objectiveId}/criteria/${criterion}/review`, "POST", fields, status);
+  await accept(firstCriterion, decision, 409);
+  await accept(firstCriterion, { ...decision, qaJobId: review.assignmentId }, 409);
+  const verified = { ...decision, qaJobId: retest.assignmentId };
+  await accept(firstCriterion, verified, 204);
+  assert.equal((await approvals())[0].revision, 1);
+  await accept(secondCriterion, verified, 409);
+  await accept(secondCriterion, { ...verified, revision: 1 }, 204);
+  assert.deepEqual(await approvals(), []);
+  assert.equal((await objectives.findOne({ _id: objectiveId })).status, "completed");
   assert.equal((await mode("stop")).state, "Stopped");
   assert.equal(await claim({}), null);
   assert.equal(await jobs.countDocuments({ missionId: { $exists: true } }), 0);

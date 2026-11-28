@@ -33,7 +33,7 @@ const uuid = (value) => typeof value === "string" && /^[a-f\d-]{36}$/.test(value
 const text = (value, max) => typeof value === "string" && value.length <= max;
 const reject = (res, status, message) => res.status(status).json({ message });
 
-async function precedingResult(job, batches, { limit = 1400 } = {}) {
+async function resultExcerpt(job, batches, { limit = 1400 } = {}) {
   const filter = { jobId: job._id, offset: { $lt: job.eventCount }, events: { $elemMatch: { view: "response" } } };
   const first = await batches.find(filter, { projection: { offset: 1, events: 1 } }).sort({ offset: 1 }).limit(5).toArray();
   const committed = first.length ? first.flatMap((batch) => batch.events.slice(0, job.eventCount - batch.offset)) : job.events || [];
@@ -42,7 +42,11 @@ async function precedingResult(job, batches, { limit = 1400 } = {}) {
   while (JSON.stringify(response).length > allowance) response = response.slice(0, -100).toWellFormed();
   const line = job.workerRole === "qa" ? await lastResponseLine(job, batches) : null;
   const qaVerdict = ["QA_VERDICT: PASS", "QA_VERDICT: FAIL", "QA_VERDICT: UNVERIFIED"].includes(line) ? line : undefined;
-  return "\n\nPreceding turn result (response excerpt): " + JSON.stringify({ id: job._id, status: job.status, qaVerdict, response });
+  return { id: job._id, status: job.status, qaVerdict, response };
+}
+
+async function precedingResult(job, batches, options) {
+  return "\n\nPreceding turn result (response excerpt): " + JSON.stringify(await resultExcerpt(job, batches, options));
 }
 
 async function lastResponseLine(job, batches) {
@@ -147,4 +151,4 @@ function createObjectiveRuns({ jobs, objectives, projects, workforce, hosts, own
   return router;
 }
 
-module.exports = { createObjectiveRuns, precedingResult, responseMarker, lastResponseLine };
+module.exports = { createObjectiveRuns, precedingResult, resultExcerpt, responseMarker, lastResponseLine };
