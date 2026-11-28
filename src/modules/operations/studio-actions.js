@@ -88,7 +88,7 @@ function createStudioActions({ proposals, jobs, projects, objectives, workforce,
     }
     const hostId = req.operationsHost._id;
     const { action, grantId } = req.body;
-    if (action === "list" && actor.executiveReview) return listMissions(actor, hostId, res);
+    if (action === "list" && !actor.missionId) return listMissions(actor, hostId, res);
     if (action === "release-status" && actor.executiveReview) {
       const control = req.operationsHost.supervisorControl;
       return res.json({
@@ -102,10 +102,12 @@ function createStudioActions({ proposals, jobs, projects, objectives, workforce,
       });
     }
     if (action === "assign") {
-      if (!actor.executiveReview || actor.missionId) return fail(res, 403, "A scheduled executive turn is required.");
-      if (!workerEnabled || await inMaintenance() || await executivePaused(owner()) ||
-          dispatchStopped(budgetStatus(req.operationsHost.usage))) return fail(res, 423, "Executive dispatch is paused.");
       const settings = await dispatch().findOne({ _id: owner() });
+      if (actor.missionId || (!actor.executiveReview && operatingMode(settings) !== "run")) {
+        return fail(res, 403, "Routine assignment from a First Mate conversation requires Run mode.");
+      }
+      if (!workerEnabled || settings?.paused || await inMaintenance() || await executivePaused(owner()) ||
+          dispatchStopped(budgetStatus(req.operationsHost.usage))) return fail(res, 423, "Executive dispatch is paused.");
       return assign(actor, req.operationsHost, req.body, res, settings);
     }
     if (action === "inspect") return inspectMission(actor, hostId, grantId, res);
@@ -120,7 +122,7 @@ function createStudioActions({ proposals, jobs, projects, objectives, workforce,
   });
 
   async function assign(actor, host, input, res, settings) {
-    const { grantId, objectiveId, employeeId, assignmentKey, instruction, assignmentType: requestedType, sourceJobId } = input;
+    const { grantId, objectiveId, employeeId, assignmentKey, instruction, assignmentType: requestedType, sourceJobId, retryJobId } = input;
     const mode = operatingMode(settings);
     const autonomous = mode === "run" && actor.operatingGeneration === runGeneration(settings);
     if ((mode || actor.operatingGeneration !== undefined) && !autonomous) {
@@ -216,6 +218,16 @@ function createStudioActions({ proposals, jobs, projects, objectives, workforce,
         return fail(res, 403, "Correction requires independent QA that ended in FAIL or UNVERIFIED.");
       }
     }
+    let retry;
+    if (retryJobId !== undefined) {
+      retry = autonomous && typeof retryJobId === "string" && uuid.test(retryJobId) && await jobs().findOne({
+        _id: retryJobId, ownerId, objectiveId, hostId: host._id, executiveAssignmentType: assignmentType,
+        "delegatedBy.scope": autonomousScope, "delegatedBy.objectiveRevision": selection.objective.revision,
+        "autonomous.generation": runGeneration(settings), "autonomous.attempt": { $gte: 1 },
+        "autonomous.sourceJobId": source?._id ?? null, status: { $in: ["failed", "interrupted"] },
+      });
+      if (!retry) return fail(res, 409, "Choose a failed or interrupted retry of the same current Run assignment.");
+    }
     const assignment = assignmentFields(selection);
     const prompt = [
       "Execute the bounded assignment below within the stated Operations profile.",
@@ -233,7 +245,8 @@ function createStudioActions({ proposals, jobs, projects, objectives, workforce,
     const legacyCorrection = correction && await jobs().findOne({
       _id: stableId([...slot, null]), ownerId, "autonomous.sourceJobId": sourceJobId,
     });
-    const id = autonomous ? legacyCorrection?._id || stableId([...slot, review || correction ? sourceJobId : null]) :
+    const id = autonomous ? (retryJobId ? stableId([retryJobId, "retry"]) :
+      legacyCorrection?._id || stableId([...slot, review || correction ? sourceJobId : null])) :
       operationsReviewId(fingerprint([ownerId, grantId, objectiveId, assignmentKey]));
     const digest = fingerprint([employeeId, instruction.trim(), assignmentType, sourceJobId]);
     const job = { _id: id, ownerId, ...assignment, prompt, hostId: host._id, workspace,
@@ -242,7 +255,8 @@ function createStudioActions({ proposals, jobs, projects, objectives, workforce,
       ...(length > LEGACY_PROMPT_LIMIT ? { requiresExtendedPrompt: true } : {}),
       executiveAssignmentType: assignmentType,
       ...(browserVerification ? { browserVerification: true } : {}),
-      ...(autonomous ? { autonomous: { generation, attempt: 0, sourceJobId: source?._id },
+      ...(autonomous ? { autonomous: { generation, attempt: retry ? retry.autonomous.attempt + 1 : 0,
+        sourceJobId: source?._id, ...(retry ? { retryOf: retry._id } : {}) },
         dispatchPriority: { high: -3, normal: -2, low: -1 }[selection.objective.priority] ?? -2 } : {}),
       delegatedBy: { employeeId: actor.studioActor.id, sourceTurnId: actor._id, sessionId: actor.sessionId,
         scope: autonomous ? autonomousScope : "executive-assignment", ...(!autonomous ? { grantId } : {}), digest, projectRevision: selection.project.revision,
@@ -250,7 +264,7 @@ function createStudioActions({ proposals, jobs, projects, objectives, workforce,
     };
     let saved;
     try {
-      if (legacyCorrection) saved = legacyCorrection;
+      if (legacyCorrection && !retryJobId) saved = legacyCorrection;
       else {
         await jobs().insertOne(job);
         saved = job;

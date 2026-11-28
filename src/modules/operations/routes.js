@@ -1524,6 +1524,10 @@ function createRouter({
       const actor = parent?.studioActor || (actors.length === 1
         ? { role: "first-mate", id: actors[0]._id, name: actors[0].name } : { role: "first-mate", binding: "unassigned" });
       studioScope = { studioTools: true, studioActor: actor };
+      if (actor.id && !conversationActor) {
+        const settings = await dispatch().findOne({ _id: owner() });
+        if (operatingMode(settings) === "run") studioScope.operatingGeneration = runGeneration(settings);
+      }
     }
     const inherited = parent?.objectiveId && parent?.employeeId ? {
       objectiveId: parent.objectiveId, employeeId: parent.employeeId,

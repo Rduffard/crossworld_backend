@@ -28,7 +28,11 @@ test("Run assignment admission ignores stale grant IDs and returns existing work
     workforce: () => ({ findOne: async ({ _id }) => _id === actorId ? studioActor : _id === employeeId ? employee : null }),
     missionRecords: () => assert.fail("Run admission consulted a historical mission grant"),
     jobs: () => ({
-      findOne: async ({ _id }) => _id === turnId ? actor : queued.get(_id),
+      findOne: async ({ _id, status }) => {
+        if (_id === turnId) return actor;
+        const job = queued.get(_id);
+        return !status || status.$in.includes(job?.status) ? job : null;
+      },
       insertOne: async job => {
         if (unrelatedDuplicate || queued.has(job._id)) throw Object.assign(new Error("Duplicate"), { code: 11000 });
         queued.set(job._id, job);
@@ -78,6 +82,24 @@ test("Run assignment admission ignores stale grant IDs and returns existing work
   unrelatedDuplicate = true;
   await assert.rejects(submit({ assignmentType: "research" }),
     { status: 500, message: "Operations request failed (HTTP 500)." });
+  actor.executiveReview = false;
+  assert.equal((await submit()).assignmentId, receipt.assignmentId);
+  settings.paused = true;
+  await assert.rejects(submit(), { status: 423, message: /dispatch is paused/ });
+  settings.paused = false;
+  actor.missionId = randomUUID();
+  await assert.rejects(submit(), { status: 403 });
+  delete actor.missionId;
+  unrelatedDuplicate = false;
+  const retryJobId = randomUUID();
+  queued.set(retryJobId, { _id: retryJobId, status: "running", autonomous: { attempt: 1 } });
+  await assert.rejects(submit({ retryJobId }), { status: 409 });
+  queued.get(retryJobId).status = "failed";
+  const retry = await submit({ retryJobId });
+  assert.notEqual(retry.assignmentId, receipt.assignmentId);
+  assert.equal(queued.get(retry.assignmentId).autonomous.retryOf, retryJobId);
+  assert.equal(queued.get(retry.assignmentId).autonomous.attempt, 2);
+  assert.deepEqual(await submit({ retryJobId }), retry);
   settings.operatingGeneration++;
   await assert.rejects(submit(), { status: 409, message: /no longer part of the active Run generation/ });
 });
