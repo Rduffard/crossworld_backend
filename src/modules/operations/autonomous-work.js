@@ -126,6 +126,7 @@ async function reconcileAutonomous({ settings, ownerId, hostId, jobs, objectives
 async function discardStoppedWork(jobs, scope, generation) {
   const stopped = { ...scope, $or: [
     { "delegatedBy.scope": autonomousScope, "autonomous.generation": { $lt: generation } },
+    { blueprintRunGeneration: { $lt: generation } },
     { executiveReview: true, $or: [{ operatingGeneration: { $exists: false } }, { operatingGeneration: { $lt: generation } }] },
   ] };
   await jobs().updateMany({ ...stopped, status: "queued" }, {

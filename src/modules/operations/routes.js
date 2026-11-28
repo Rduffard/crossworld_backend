@@ -138,7 +138,7 @@ function createRouter({
   const blueprintDefinitions = () => db().collection("operations_blueprints");
   const blueprintRuns = () => db().collection("operations_blueprint_runs");
   const blueprints = createBlueprints({
-    definitions: blueprintDefinitions, runs: blueprintRuns, jobs, objectives, projects, workforce, hosts,
+    definitions: blueprintDefinitions, runs: blueprintRuns, jobs, objectives, projects, workforce, hosts, dispatch,
     owner, workerEnabled, inMaintenance, hostLimit, eventBatches,
   });
   const reviewOnlyHost = host => host.isolatedReviewSnapshot === true && host.backgroundReviews === true &&
@@ -313,7 +313,7 @@ function createRouter({
       ["mission", () => missions.reconcile(host)],
     ];
     if (!usageHoldUntil(host.usage)) {
-      tasks.push(["blueprint", () => blueprints.reconcile(scope)]);
+      tasks.push(["blueprint", () => blueprints.reconcile(scope, settings)]);
       if (settings?.parentContinuation === true && host.extendedPrompts === true && claimOptions?.extendedPrompts === true) {
         tasks.push(["parent continuation", () => reconcileParentContinuations({ jobs: jobs(), eventBatches: eventBatches(), ...scope })]);
       }
@@ -566,6 +566,8 @@ function createRouter({
           $and: [
             ...capabilities,
             autonomousClaimFilter(executiveEnabled && !held ? settings : null),
+            { blueprintRunGeneration: !held && operatingMode(settings) === "run"
+              ? { $in: [null, runGeneration(settings)] } : { $exists: false } },
             ...(!background && allocated && !held ? [{ $or: [
               { delegatedBy: { $exists: false } },
               { "delegatedBy.scope": autonomousScope, workerRole: "correction" },
@@ -635,6 +637,7 @@ function createRouter({
     }
     if (job.objectiveId && job.employeeId && !job.runAuthorizedAt && job.status === "running") {
       const autonomous = job.delegatedBy?.scope === autonomousScope;
+      const generation = autonomous ? job.autonomous.generation : job.blueprintRunGeneration;
       const [objective, employee] = await Promise.all([
         objectives().findOne({ _id: job.objectiveId, ownerId: scope.ownerId, status: "active",
           ...(job.delegatedBy ? { revision: job.delegatedBy.objectiveRevision } : {}),
@@ -655,10 +658,10 @@ function createRouter({
         ...(job.delegatedBy ? { revision: job.delegatedBy.projectRevision } : {}),
         ...(job.blueprintRevisions ? { revision: job.blueprintRevisions.project } : {}),
       }, { projection: { _id: 1 } });
-      const currentSettings = autonomous && await dispatch().findOne({ _id: scope.ownerId });
-      if (autonomous && (operatingMode(currentSettings) !== "run" || runGeneration(currentSettings) !== job.autonomous.generation ||
+      const currentSettings = generation !== undefined && await dispatch().findOne({ _id: scope.ownerId });
+      if (generation !== undefined && (operatingMode(currentSettings) !== "run" || runGeneration(currentSettings) !== generation ||
           currentSettings.paused || maintenanceActive(currentSettings))) {
-        const stopped = runGeneration(currentSettings) !== job.autonomous.generation;
+        const stopped = runGeneration(currentSettings) !== generation;
         await jobs().updateOne(authorization, {
           $set: stopped ? { status: "cancelled", finishedAt: new Date() } : { status: "queued" },
           $unset: { activeHost: "", instance: "", leaseUntil: "", startedAt: "" },
@@ -1005,6 +1008,7 @@ function createRouter({
       if (mode === "stop") {
         const settings = await dispatch().findOne({ _id: owner() });
         await discardStoppedWork(jobs, { ownerId: owner() }, runGeneration(settings));
+        await blueprints.discardStoppedRuns({ ownerId: owner() }, runGeneration(settings));
       }
       return res.json(await executive.view(owner()));
     }
@@ -1238,6 +1242,10 @@ function createRouter({
     ]);
     if (maintenanceActive(settings)) return "Production maintenance";
     if (settings?.paused) return "Dispatch paused";
+    if (job.blueprintRunGeneration !== undefined &&
+        (operatingMode(settings) !== "run" || job.blueprintRunGeneration !== runGeneration(settings))) {
+      return operatingMode(settings) === "pause" ? "Operations is paused" : "This Blueprint run was stopped";
+    }
     if (job.resumedFrom && settings?.parentContinuation !== true) return "Automatic parent continuation is disabled";
     if (!host || !online(host)) return "Waiting for the relay to reconnect";
     if (job.profile === "scoped" && (host.scopedRevision !== job.scopedRevision || !host.profiles?.includes("scoped"))) {
@@ -1246,7 +1254,9 @@ function createRouter({
     if (job.isolatedReview && (host._id !== isolatedReviewHostId() || !reviewOnlyHost(host))) {
       return "Waiting for the isolated read-only review relay";
     }
-    if ((job.delegatedBy || job.reviewOf || job.seriesId) && usageHoldUntil(host.usage)) return "Waiting for subscription capacity";
+    if ((job.delegatedBy || job.reviewOf || job.seriesId || job.blueprintRunId) && usageHoldUntil(host.usage)) {
+      return "Waiting for subscription capacity";
+    }
     if (host.backgroundReviews === true) {
       const other = await jobs().findOne({
         ownerId, hostId: job.hostId, activeHost: job.delegatedBy ? job.hostId : job.hostId + ":review",

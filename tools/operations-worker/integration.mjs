@@ -1073,6 +1073,59 @@ try {
       assert.equal((await api("/objectives/" + designObjective._id, { user: foundationOwner }))[1].status, "active");
     }
     console.log("Typed Blueprint review, run-authorized routine correction, legacy approval and independent retest PASS");
+    const structuredDispatch = db.db.collection("operations_dispatch");
+    const previousDispatch = await structuredDispatch.findOne({ _id: foundationOwner });
+    const setStructuredMode = operatingMode => structuredDispatch.updateOne({ _id: foundationOwner },
+      { $set: { operatingMode, executivePaused: operatingMode !== "run" } }, { upsert: true });
+    const structuredHandoff = (overrides = {}) => "WORKFLOW_HANDOFF " + JSON.stringify({
+      outcome: "completed", qaVerdict: null, evidence: ["fixture:marker"], remainingCriteria: [],
+      nextAction: "advance", capabilities: [], defects: [], dependencies: [], intervention: "none", ...overrides,
+    });
+    try {
+      await setStructuredMode("run");
+      for (const scenario of ["correction", "external blocker", "malformed"]) {
+        const structuredRun = { ...typedRunRequest, runId: randomUUID(), handoffProtocol: "structured-v1" };
+        assert.equal((await blueprintApi(typedPath + "/runs", "POST", structuredRun))[0], 201);
+        await finishStep(await claimParent(), structuredHandoff());
+        await setStructuredMode("pause");
+        assert.equal(await claimParent(), null);
+        await setStructuredMode("run");
+        const qa = await claimParent();
+        assert.equal(qa.workerRole, "qa");
+        await finishStep(qa, scenario === "malformed" ? "QA_VERDICT: FAIL" : scenario === "external blocker" ?
+          structuredHandoff({ outcome: "blocked", qaVerdict: "unverified", nextAction: "escalate", dependencies: ["Owner fixture unavailable"] }) :
+          "Long narrative ".repeat(40) + "\n" + structuredHandoff({ qaVerdict: "fail", nextAction: "correct",
+            defects: ["Marker missing from fixture"], remainingCriteria: ["Marker must exist"] }));
+        if (scenario === "correction") {
+          const repair = await claimParent();
+          assert.match(repair.prompt, /Marker missing from fixture/);
+          await finishStep(repair, structuredHandoff({ evidence: ["fixture:corrected-marker"] }));
+          const retest = await claimParent();
+          assert.match(retest.prompt, /fixture:corrected-marker/);
+          assert.match(retest.prompt, /Marker missing from fixture/);
+          await finishStep(retest, structuredHandoff({ qaVerdict: "pass" }));
+        }
+        assert.equal(await claimParent(), null);
+        assert.equal(await claimParent(), null);
+        const report = (await blueprintApi("/blueprints", "GET"))[1].runs.find(item => item._id === structuredRun.runId);
+        assert.equal(report.status, scenario === "correction" ? "completed" : "blocked");
+        assert.equal(report.steps[1].handoff.status, scenario === "malformed" ? "malformed" : "valid");
+        assert.equal(await jobs.countDocuments({ blueprintRunId: structuredRun.runId }), scenario === "correction" ? 4 : 2);
+      }
+      const stoppedRun = { ...typedRunRequest, runId: randomUUID(), handoffProtocol: "structured-v1" };
+      assert.equal((await blueprintApi(typedPath + "/runs", "POST", stoppedRun))[0], 201);
+      const stoppedJob = await claimParent();
+      assert.equal((await blueprintApi("/executive-service", "PATCH", { mode: "stop" }))[0], 200);
+      assert.equal((await jobs.findOne({ _id: stoppedJob._id })).status, "cancelling");
+      assert.equal((await blueprintApi("/blueprints", "GET"))[1].runs.find(item => item._id === stoppedRun.runId).status, "cancelled");
+      await reviewSend("/jobs/" + stoppedJob._id + "/sync", {
+        instance: reviewInstance, offset: 0, events: [], result: { status: "cancelled", error: "" },
+      });
+    } finally {
+      if (previousDispatch) await structuredDispatch.replaceOne({ _id: foundationOwner }, previousDispatch);
+      else await structuredDispatch.deleteOne({ _id: foundationOwner });
+    }
+    console.log("Structured Blueprint evidence, correction, retest, pause, durable blockers and dispatch deduplication PASS");
     const scopedRevision = "a".repeat(64);
     const scopedHeartbeat = { instance: reviewInstance, efforts: ["low"], profiles: ["read-only", "development", "scoped"],
       extendedPrompts: true, backgroundReviews: true, blueprintBranches: true, scopedRevision };
