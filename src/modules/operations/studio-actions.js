@@ -124,7 +124,11 @@ function createStudioActions({ proposals, jobs, projects, objectives, workforce,
   async function assign(actor, host, input, res, settings) {
     const { grantId, objectiveId, employeeId, assignmentKey, instruction, assignmentType: requestedType, sourceJobId, retryJobId } = input;
     const mode = operatingMode(settings);
-    const autonomous = mode === "run" && actor.operatingGeneration === runGeneration(settings);
+    const generation = runGeneration(settings);
+    // Direct conversations already leased at rollout can join the initial Run generation.
+    // Once Stop advances it, all callers must carry an explicit generation.
+    const actorGeneration = actor.operatingGeneration ?? (!actor.executiveReview && generation === 0 ? 0 : undefined);
+    const autonomous = mode === "run" && actorGeneration === generation;
     if ((mode || actor.operatingGeneration !== undefined) && !autonomous) {
       return fail(res, 409, "This executive turn is no longer part of the active Run generation.");
     }
@@ -240,7 +244,6 @@ function createStudioActions({ proposals, jobs, projects, objectives, workforce,
     ].join("\n\n");
     const length = prompt.length + assignment.assignmentContext.length;
     if (length > hostLimit(host)) return fail(res, 400, "The assignment exceeds the relay prompt limit.");
-    const generation = runGeneration(settings);
     const slot = [ownerId, autonomousScope, generation, objectiveId, selection.objective.revision, assignmentType];
     const legacyCorrection = correction && await jobs().findOne({
       _id: stableId([...slot, null]), ownerId, "autonomous.sourceJobId": sourceJobId,

@@ -102,4 +102,8 @@ test("Run assignment admission ignores stale grant IDs and returns existing work
   assert.deepEqual(await submit({ retryJobId }), retry);
   settings.operatingGeneration++;
   await assert.rejects(submit(), { status: 409, message: /no longer part of the active Run generation/ });
+  delete actor.operatingGeneration;
+  await assert.rejects(submit(), { status: 409, message: /no longer part of the active Run generation/ });
+  settings.operatingGeneration = 0;
+  assert.equal((await submit()).state, "queued");
 });
