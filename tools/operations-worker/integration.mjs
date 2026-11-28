@@ -1184,7 +1184,19 @@ try {
       id: reviewSource, hostId: reviewHost, workspace: "development",
       model: "gpt-6.2-sol", effort: "low", prompt: "Coordinate the read-only review.", studioTools: true,
     };
-    assert.equal((await sendConversation(browse))[0], 201);
+    const dispatchRecords = db.db.collection("operations_dispatch");
+    const savedDispatch = await dispatchRecords.findOne({ _id: foundationOwner });
+    try {
+      await dispatchRecords.updateOne({ _id: foundationOwner },
+        { $set: { operatingMode: "run", operatingGeneration: 2 } }, { upsert: true });
+      assert.equal((await sendConversation(browse))[0], 201);
+      const created = await jobs.findOne({ _id: reviewSource, ownerId: foundationOwner });
+      assert.equal(created.operatingGeneration, 2);
+      assert.equal(created.studioActor.id, barnaby._id);
+    } finally {
+      if (savedDispatch) await dispatchRecords.replaceOne({ _id: foundationOwner }, savedDispatch);
+      else await dispatchRecords.deleteOne({ _id: foundationOwner });
+    }
     assert.equal((await reviewSend("/claim", { instance: reviewInstance }))._id, reviewSource);
     const linked = await reviewSend("/jobs/" + reviewSource + "/delegate-operations-review", request);
     const parallelReview = await reviewSend("/claim", reviewLane);

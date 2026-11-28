@@ -28,10 +28,14 @@ test("Run assignment admission ignores stale grant IDs and returns existing work
     workforce: () => ({ findOne: async ({ _id }) => _id === actorId ? studioActor : _id === employeeId ? employee : null }),
     missionRecords: () => assert.fail("Run admission consulted a historical mission grant"),
     jobs: () => ({
-      findOne: async ({ _id, status }) => {
+      findOne: async ({ _id, ...filter }) => {
         if (_id === turnId) return actor;
         const job = queued.get(_id);
-        return !status || status.$in.includes(job?.status) ? job : null;
+        if (!job) return null;
+        return Object.entries(filter).every(([key, expected]) => {
+          const actual = key.split(".").reduce((record, field) => record?.[field], job);
+          return expected?.$in ? expected.$in.includes(actual) : (actual ?? null) === expected;
+        }) ? job : null;
       },
       insertOne: async job => {
         if (unrelatedDuplicate || queued.has(job._id)) throw Object.assign(new Error("Duplicate"), { code: 11000 });
@@ -92,14 +96,30 @@ test("Run assignment admission ignores stale grant IDs and returns existing work
   delete actor.missionId;
   unrelatedDuplicate = false;
   const retryJobId = randomUUID();
-  queued.set(retryJobId, { _id: retryJobId, status: "running", autonomous: { attempt: 1 } });
+  const predecessor = { ...queued.get(receipt.assignmentId), _id: retryJobId, status: "running",
+    autonomous: { generation: settings.operatingGeneration, attempt: 1, retryOf: receipt.assignmentId } };
+  queued.set(retryJobId, predecessor);
   await assert.rejects(submit({ retryJobId }), { status: 409 });
-  queued.get(retryJobId).status = "failed";
+  predecessor.status = "failed";
+  for (const [record, field, invalid] of [
+    [predecessor, "ownerId", randomUUID()], [predecessor, "hostId", "other-relay"],
+    [predecessor, "objectiveId", randomUUID()], [predecessor, "executiveAssignmentType", "qa"],
+    [predecessor.delegatedBy, "scope", "other"], [predecessor.delegatedBy, "objectiveRevision", 0],
+    [predecessor.autonomous, "generation", 1], [predecessor.autonomous, "sourceJobId", randomUUID()],
+    [predecessor.autonomous, "attempt", 0],
+  ]) {
+    const original = record[field];
+    record[field] = invalid;
+    await assert.rejects(submit({ retryJobId }), { status: 409 }, field);
+    record[field] = original;
+  }
   const retry = await submit({ retryJobId });
   assert.notEqual(retry.assignmentId, receipt.assignmentId);
   assert.equal(queued.get(retry.assignmentId).autonomous.retryOf, retryJobId);
   assert.equal(queued.get(retry.assignmentId).autonomous.attempt, 2);
   assert.deepEqual(await submit({ retryJobId }), retry);
+  queued.get(retry.assignmentId).status = "failed";
+  await assert.rejects(submit({ retryJobId: retry.assignmentId }), { status: 409 });
   settings.operatingGeneration++;
   await assert.rejects(submit(), { status: 409, message: /no longer part of the active Run generation/ });
   delete actor.operatingGeneration;

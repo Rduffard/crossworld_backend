@@ -71,7 +71,7 @@ const studioMissionTool = {
       assignmentType: { type: "string", enum: ["implementation", "research", "qa", "browser"] },
       instruction: { type: "string", maxLength: 2200 },
       sourceJobId: { type: "string" },
-      retryJobId: { type: "string", description: "Failed or interrupted retry of the same assignment in the current Run." },
+      retryJobId: { type: "string", description: "Failed or interrupted automatic retry of the same assignment in the current Run. Allows one commissioned retry." },
       endsAt: { type: "string", description: "New operating window end as an ISO 8601 timestamp." },
       step: { type: "string", description: "The blocked step key for a delegated recovery." },
       resolution: { type: "string", maxLength: 800, description: "How to resolve the blocker within the step's existing authority." },

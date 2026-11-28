@@ -227,10 +227,10 @@ function createStudioActions({ proposals, jobs, projects, objectives, workforce,
       retry = autonomous && typeof retryJobId === "string" && uuid.test(retryJobId) && await jobs().findOne({
         _id: retryJobId, ownerId, objectiveId, hostId: host._id, executiveAssignmentType: assignmentType,
         "delegatedBy.scope": autonomousScope, "delegatedBy.objectiveRevision": selection.objective.revision,
-        "autonomous.generation": runGeneration(settings), "autonomous.attempt": { $gte: 1 },
+        "autonomous.generation": generation, "autonomous.attempt": 1,
         "autonomous.sourceJobId": source?._id ?? null, status: { $in: ["failed", "interrupted"] },
       });
-      if (!retry) return fail(res, 409, "Choose a failed or interrupted retry of the same current Run assignment.");
+      if (!retry) return fail(res, 409, "Choose the failed or interrupted automatic retry of the same current Run assignment.");
     }
     const assignment = assignmentFields(selection);
     const prompt = [
