@@ -225,12 +225,12 @@ function createStudioActions({ proposals, jobs, projects, objectives, workforce,
     let retry;
     if (retryJobId !== undefined) {
       retry = autonomous && typeof retryJobId === "string" && uuid.test(retryJobId) && await jobs().findOne({
-        _id: retryJobId, ownerId, objectiveId, hostId: host._id, executiveAssignmentType: assignmentType,
+        _id: retryJobId, ownerId, objectiveId, employeeId, hostId: host._id, executiveAssignmentType: assignmentType,
         "delegatedBy.scope": autonomousScope, "delegatedBy.objectiveRevision": selection.objective.revision,
         "autonomous.generation": generation, "autonomous.attempt": 1,
         "autonomous.sourceJobId": source?._id ?? null, status: { $in: ["failed", "interrupted"] },
       });
-      if (!retry) return fail(res, 409, "Choose the failed or interrupted automatic retry of the same current Run assignment.");
+      if (!retry) return fail(res, 409, "Choose the failed or interrupted automatic retry of this Run assignment for the same employee.");
     }
     const assignment = assignmentFields(selection);
     const prompt = [
@@ -278,6 +278,9 @@ function createStudioActions({ proposals, jobs, projects, objectives, workforce,
       if (!saved) throw error;
     }
     const receipt = { assignmentId: id, state: saved.status, url: "/operations?workspace=command&job=" + id };
+    if (retryJobId && saved.employeeId !== employeeId) {
+      return fail(res, 409, "A commissioned retry already exists for a different employee.", receipt);
+    }
     if (saved?.delegatedBy?.digest === digest) return res.json(receipt);
     if (autonomous) return res.json({ ...receipt, reused: true });
     return fail(res, 409, "This assignment key already identifies different work.", receipt);

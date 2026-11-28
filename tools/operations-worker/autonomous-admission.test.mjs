@@ -103,7 +103,8 @@ test("Run assignment admission ignores stale grant IDs and returns existing work
   predecessor.status = "failed";
   for (const [record, field, invalid] of [
     [predecessor, "ownerId", randomUUID()], [predecessor, "hostId", "other-relay"],
-    [predecessor, "objectiveId", randomUUID()], [predecessor, "executiveAssignmentType", "qa"],
+    [predecessor, "objectiveId", randomUUID()], [predecessor, "employeeId", randomUUID()],
+    [predecessor, "executiveAssignmentType", "qa"],
     [predecessor.delegatedBy, "scope", "other"], [predecessor.delegatedBy, "objectiveRevision", 0],
     [predecessor.autonomous, "generation", 1], [predecessor.autonomous, "sourceJobId", randomUUID()],
     [predecessor.autonomous, "attempt", 0],
@@ -118,6 +119,10 @@ test("Run assignment admission ignores stale grant IDs and returns existing work
   assert.equal(queued.get(retry.assignmentId).autonomous.retryOf, retryJobId);
   assert.equal(queued.get(retry.assignmentId).autonomous.attempt, 2);
   assert.deepEqual(await submit({ retryJobId }), retry);
+  const savedRetry = queued.get(retry.assignmentId);
+  savedRetry.employeeId = randomUUID();
+  await assert.rejects(submit({ retryJobId }), { status: 409, message: /different employee/ });
+  savedRetry.employeeId = employeeId;
   queued.get(retry.assignmentId).status = "failed";
   await assert.rejects(submit({ retryJobId: retry.assignmentId }), { status: 409 });
   settings.operatingGeneration++;
