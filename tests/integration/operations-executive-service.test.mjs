@@ -556,4 +556,27 @@ test("objective discovery replays receipts across restart using numeric revision
   assert.doesNotMatch(second.prompt, /objective needs planning (legacy|stable)/);
   await restart().reconcile(host, { safetyNet: true });
   assert.equal((await collections.objectives().findOne({ _id: "numeric" })).executivePlanningObservedRevision, 2);
+
+  await collections.dispatch().updateOne({ _id: host.ownerId }, {
+    $set: { operatingMode: "run", operatingGeneration: 1 },
+  });
+  await collections.jobs().updateOne({ _id: second._id }, { $set: { status: "completed", finishedAt: new Date(now) } });
+  now += 6 * 60_000;
+  await restart().reconcile(host, { safetyNet: true });
+  const run = await collections.jobs().findOne({ executiveReview: true, operatingGeneration: 1 });
+  assert.ok(run);
+  await collections.jobs().updateOne({ _id: run._id }, { $set: { status: "completed", finishedAt: new Date(now) } });
+  now += 59 * 60_000;
+  await restart().reconcile(host, { safetyNet: true });
+  assert.equal(await collections.jobs().countDocuments({ executiveReview: true, operatingGeneration: 1 }), 1);
+
+  now += 60_000;
+  await collections.dispatch().updateOne({ _id: host.ownerId }, { $set: { executivePaused: true } });
+  await restart().reconcile(host, { safetyNet: true });
+  assert.equal(await collections.jobs().countDocuments({ executiveReview: true, operatingGeneration: 1 }), 1);
+  await collections.dispatch().updateOne({ _id: host.ownerId }, { $set: { executivePaused: false } });
+  await Promise.all([restart().reconcile(host, { safetyNet: true }), restart().reconcile(host, { safetyNet: true })]);
+  const planning = await collections.jobs().find({ executiveTrigger: "periodic-planning" }).toArray();
+  assert.equal(planning.length, 1);
+  assert.match(planning[0].prompt, /prepare one objective proposal/);
 });

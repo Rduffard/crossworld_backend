@@ -8,6 +8,7 @@ const { autonomousClaimFilter, operatingMode, runGeneration } = require("./auton
 
 const wakeInterval = 2 * 60_000;
 const defaultReconcileInterval = 5 * 60_000;
+const periodicPlanningInterval = 60 * 60_000;
 const recentLimit = 500;
 const conditionsPerReview = 40;
 const inFlight = ["queued", "running", "cancelling"];
@@ -162,9 +163,10 @@ function createExecutiveService({
     const notified = eventVersion > (checkpoint?.eventVersion ?? 0);
     const due = safetyNet && reconcileInterval > 0 &&
       now - (+checkpoint?.checkedAt || 0) >= reconcileInterval;
+    const periodicPlanning = autonomous && safetyNet && state && now - lastActivity >= periodicPlanningInterval;
     const recoverReview = autonomous && ["failed", "interrupted"].includes(previous?.status) &&
       state.reservation.operatingGeneration === runGeneration(settings) && !state.reservation.recovery;
-    if (state && checkpoint && !notified && !due && !recoverReview &&
+    if (state && checkpoint && !notified && !due && !recoverReview && !periodicPlanning &&
         !checkpoint.pendingConditions?.length && !checkpoint.moreAssignments) return;
 
     // Drain persisted batches before discovery so a backlog cannot overflow the checkpoint.
@@ -199,7 +201,7 @@ function createExecutiveService({
       "executiveService.reservation.id": state?.reservation?.id || { $exists: false },
       "executiveWatchtower.version": checkpoint?.version ?? { $exists: false },
     };
-    if (state && !changed.length && !recoverReview && (!autonomous || checkpoint?.operatingGeneration === runGeneration(settings))) {
+    if (state && !changed.length && !recoverReview && !periodicPlanning && (!autonomous || checkpoint?.operatingGeneration === runGeneration(settings))) {
       await dispatch().updateOne(reservationGuard, { $set: { executiveWatchtower: nextCheckpoint } });
       return;
     }
@@ -217,7 +219,9 @@ function createExecutiveService({
     const ordinaryWork = autonomous ? [
       "BEDROCK is in Run. Call coordinate_studio_mission with action assign, objectiveId, employeeId, assignmentKey, assignmentType and instruction. Omit grantId. Use an active project objective and an employee in your reporting chain in that project workspace. Use implementation for both development and workshop production. Missions and Blueprints are optional.",
       "Read each objective's existing assignments and their verdicts before dispatch. A reused assignment receipt points to the existing work. Read that result and take its next step. For completed implementation, correction or research, commission independent QA with the completed assignment ID and a different employee. Use historical mission results as evidence in the instruction. After FAIL or UNVERIFIED, commission a correction using the QA job ID as sourceJobId whenever an employee can address a concrete gap or gather missing evidence within their workspace. Then independently retest the new result. Skip verified objectives and continue past owner-gated work. Do not bypass any approval or publish or promote production art.",
-      "Prioritize migrated ENDURANCE objectives. Commission fresh isolated verification when current functional evidence can satisfy a prerequisite. Keep historical mission verdicts distinct. If an automatic retry failed or was interrupted, diagnose the cause and commission a new attempt with retryJobId. When prerequisites have independent QA, commission the integrated demonstration. Its verified result appears in Approvals for owner acceptance.",
+      "Preserve relay and controller reliability first. Next, delegate outstanding functional defects and prioritize visible, cohesive Operations workflows. Ask for rendered evidence, screenshots and a demonstrated user workflow where applicable.",
+      "Use migrated ENDURANCE objectives where they serve these priorities. Commission fresh isolated verification when current evidence can satisfy a prerequisite. If an automatic retry failed or was interrupted, diagnose the cause and commission a new attempt with retryJobId. When the integrated demonstration's prerequisites have independent QA, commission the demonstration for owner acceptance.",
+      periodicPlanning && "This is a periodic planning review. Check for useful next work across active projects, including previously blocked objectives that can now advance. If no existing objective can advance, identify a concrete improvement aligned with an active project's goals and prepare one objective proposal if an equivalent objective or pending proposal does not already exist.",
     ] : [];
     const instructions = [
       "Run an executive review using the existing Operations records and supported studio tools.",
@@ -237,7 +241,7 @@ function createExecutiveService({
       LEGACY_PROMPT_LIMIT - instructions.length - heading.length);
     const id = randomUUID();
     const next = { hostId: host._id, sessionId: state?.sessionId || id, reservation: {
-      id, at: new Date(now), trigger: !state ? "enrollment" : notified ? "event" : "reconciliation",
+      id, at: new Date(now), trigger: !state ? "enrollment" : notified ? "event" : periodicPlanning ? "periodic-planning" : "reconciliation",
       actor: { id: actors[0]._id, name: actors[0].name, role: "first-mate" },
       model: source.model, workspace: source.workspace, effort: effortFor(host), prompt, outcomeReceipts: true,
       ...(autonomous ? { operatingGeneration: runGeneration(settings) } : {}),
