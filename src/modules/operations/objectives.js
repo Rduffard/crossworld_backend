@@ -1,5 +1,6 @@
 const { randomUUID } = require("node:crypto");
 const express = require("express");
+const { deliveryQaEvidence } = require("./objective-runs");
 
 const idPattern = /^[a-f\d-]{36}$/;
 const nonempty = (value, limit) =>
@@ -22,7 +23,7 @@ function objectiveRecord({ input, ownerId, projectId, id = randomUUID(), now = n
   };
 }
 
-function createObjectives({ records, projects, jobs, jobView, owner }) {
+function createObjectives({ records, projects, jobs, jobView, owner, eventBatches }) {
   const router = express.Router();
 
   router.get("/", async (req, res) => {
@@ -76,6 +77,7 @@ function createObjectives({ records, projects, jobs, jobView, owner }) {
     if (qaJobId) {
       filter["autonomousDelivery.qaJobId"] = qaJobId;
       filter["autonomousDelivery.objectiveRevision"] = revision;
+      filter["autonomousDelivery.verifiedAt"] = { $type: "date" };
       filter["autonomousMigration.ownerAcceptance"] = true;
     }
     const objective = await records().findOne(filter);
@@ -85,11 +87,18 @@ function createObjectives({ records, projects, jobs, jobView, owner }) {
     if (objective.autonomousMigration?.ownerAcceptance && !qaJobId) {
       return res.status(409).json({ message: "Review the current independently verified delivery in Approvals." });
     }
+    if (qaJobId) {
+      const qa = await jobs().findOne({ _id: qaJobId, ownerId: filter.ownerId, objectiveId: id, status: "completed" });
+      if (!await deliveryQaEvidence(qa, id, eventBatches())) {
+        return res.status(409).json({ message: "Independent QA evidence is unavailable for this delivery." });
+      }
+    }
     const now = new Date();
     const review = { decision, evidence: evidence.trim(), at: now, ...(qaJobId ? { qaJobId } : {}) };
     const criteria = objective.criteria.map((criterion) =>
       criterion.id === criterionId ? { ...criterion, review } : criterion);
-    const complete = criteria.every((criterion) => criterion.review?.decision === "accepted");
+    const complete = criteria.every((criterion) => criterion.review?.decision === "accepted" &&
+      (!qaJobId || criterion.review.qaJobId === qaJobId));
     const updates = { criteria, updatedAt: now, ...(complete ? { status: "completed", completedAt: now } : {}) };
     if (qaJobId && decision === "accepted" && !complete) {
       updates["autonomousDelivery.objectiveRevision"] = revision + 1;

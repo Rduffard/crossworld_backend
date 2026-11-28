@@ -126,7 +126,26 @@ test("Run admits mission-free implementation and independent QA, with bounded re
   await accept(firstCriterion, verified, 204);
   assert.equal((await approvals())[0].revision, 1);
   await accept(secondCriterion, verified, 409);
-  await accept(secondCriterion, { ...verified, revision: 1 }, 204);
+  await accept(secondCriterion, { ...verified, revision: 1, decision: "rejected" }, 204);
+  assert.deepEqual(await approvals(), []);
+
+  const replacementQa = randomUUID();
+  await objectives.updateOne({ _id: objectiveId }, { $set: {
+    "autonomousDelivery.qaJobId": replacementQa, "autonomousDelivery.objectiveRevision": 2,
+  } });
+  const replacementDecision = { ...decision, qaJobId: replacementQa, revision: 2 };
+  assert.equal((await approvals())[0].qaEvidence, "");
+  await accept(secondCriterion, replacementDecision, 409);
+  await jobs.insertOne({ _id: replacementQa, ownerId, objectiveId: randomUUID(), status: "completed",
+    executiveAssignmentType: "qa", eventCount: 1, events: [{ view: "response", text: "Replacement verified\nQA_VERDICT: PASS" }] });
+  assert.equal((await approvals())[0].qaEvidence, "");
+  await accept(secondCriterion, replacementDecision, 409);
+  await jobs.updateOne({ _id: replacementQa }, { $set: { objectiveId } });
+  assert.match((await approvals())[0].qaEvidence, /Replacement verified/);
+  await accept(secondCriterion, replacementDecision, 204);
+  assert.equal((await approvals())[0].revision, 3);
+  assert.equal((await objectives.findOne({ _id: objectiveId })).status, "active");
+  await accept(firstCriterion, { ...replacementDecision, revision: 3 }, 204);
   assert.deepEqual(await approvals(), []);
   assert.equal((await objectives.findOne({ _id: objectiveId })).status, "completed");
   assert.equal((await mode("stop")).state, "Stopped");
