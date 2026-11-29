@@ -51,6 +51,7 @@ async function reconcileParentContinuations({ jobs, eventBatches, ownerId, hostI
       await jobs.insertOne({
         _id: id, ownerId, hostId, sessionId, parentId: parent._id, successorOf: parent._id, resumedFrom: child._id,
         workspace: source.workspace, profile: source.profile || "read-only", model: source.model, effort: source.effort,
+        ...(source.workforceFullAccess ? { workforceFullAccess: true } : {}),
         ...(source.scopedRevision ? { scopedRevision: source.scopedRevision } : {}),
         studioTools: true, studioActor: source.studioActor, codexThreadId: source.codexThreadId,
         workerRole: "direct", status: "queued", prompt, requiresExtendedPrompt: true,

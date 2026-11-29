@@ -2,6 +2,7 @@ const { createHash } = require("node:crypto");
 const express = require("express");
 const { LEGACY_PROMPT_LIMIT } = require("./prompt-limits");
 const { redact } = require("./diagnostics");
+const { employeeExecution } = require("./relay-claims");
 
 const plans = {
   qa: {
@@ -121,7 +122,8 @@ function createObjectiveRuns({ jobs, objectives, projects, workforce, hosts, own
     }
     const executionHost = source.isolatedReview ? source.resumeParent?.hostId : source.hostId;
     const host = executionHost && await hosts().findOne({ _id: executionHost, ownerId, revokedAt: null });
-    const profile = plan.edits ? source.workspace : "read-only";
+    const execution = employeeExecution(host, plan.edits ? source.workspace : "read-only");
+    const { profile } = execution;
     if (!host || !(host.profiles || ["read-only"]).includes(profile) || !host.efforts?.includes(source.effort)) {
       return reject(res, 409, "The source host must support the requested profile at the source effort.");
     }
@@ -145,7 +147,7 @@ function createObjectiveRuns({ jobs, objectives, projects, workforce, hosts, own
         _id: id, ownerId, workerRole: role, objectiveId, reviewOf: sourceId, employeeId, requestDigest,
         ...(resumeParent ? { resumeParent } : {}),
         ...(project ? { projectId: project._id } : {}),
-        hostId: executionHost, workspace: source.workspace, profile, model: source.model,
+        hostId: executionHost, workspace: source.workspace, ...execution, model: source.model,
         effort: source.effort, prompt, reviewerName: reviewer.name, sessionId: id, parentId: null,
         title: plan.title + " - " + objective.title, codexThreadId: null, status: "waiting", createdAt: new Date(),
         ...(prompt.length > LEGACY_PROMPT_LIMIT ? { requiresExtendedPrompt: true } : {}),

@@ -3,7 +3,7 @@ const { precedingResult } = require("./objective-runs");
 const { budgetStatus, usageHoldUntil } = require("./usage");
 const { actionableGrants, conditionHeading, executiveEvents } = require("./executive-events");
 const { LEGACY_PROMPT_LIMIT } = require("./prompt-limits");
-const { relayJobCapabilities } = require("./relay-claims");
+const { relayJobCapabilities, employeeExecution } = require("./relay-claims");
 const { autonomousClaimFilter, operatingMode, runGeneration } = require("./autonomous-work");
 
 const wakeInterval = 2 * 60_000;
@@ -40,7 +40,7 @@ function createExecutiveService({
   const effortFor = host => ["low", "minimal", "none"].find(effort => host?.efforts?.includes(effort));
   const hold = (host, now) => usageHoldUntil(host?.usage, now);
   const compatible = host => host && !host.missionOnly && !host.isolatedReviewSnapshot &&
-    host.profiles?.includes("read-only") && effortFor(host);
+    host.profiles?.includes(employeeExecution(host, "read-only").profile) && effortFor(host);
   const isolationFilter = host => host._id === isolatedReviewHostId()
     ? { isolatedReview: true } : { isolatedReview: { $ne: true } };
   const isPaused = async ownerId => !enabled || paused(await dispatch().findOne({ _id: ownerId }), clock());
@@ -117,7 +117,7 @@ function createExecutiveService({
       executiveOutcomeReceipts: reservation.outcomeReceipts === true,
       ...(reservation.operatingGeneration === undefined ? {} : { operatingGeneration: reservation.operatingGeneration }),
       executiveTrigger: reservation.trigger, workerRole: "direct",
-      profile: "read-only", status: "queued", prompt: reservation.prompt,
+      profile: "read-only", ...reservation.execution, status: "queued", prompt: reservation.prompt,
       createdAt: reservation.at, events: [], eventCount: 0, codexThreadId: null,
     } }, { upsert: true });
   }
@@ -244,6 +244,7 @@ function createExecutiveService({
       id, at: new Date(now), trigger: !state ? "enrollment" : notified ? "event" : periodicPlanning ? "periodic-planning" : "reconciliation",
       actor: { id: actors[0]._id, name: actors[0].name, role: "first-mate" },
       model: source.model, workspace: source.workspace, effort: effortFor(host), prompt, outcomeReceipts: true,
+      execution: employeeExecution(host, "read-only"),
       ...(autonomous ? { operatingGeneration: runGeneration(settings) } : {}),
       ...(recoverReview ? { recovery: true } : {}),
     } };

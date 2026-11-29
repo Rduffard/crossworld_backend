@@ -17,10 +17,11 @@ function createRecurrence({ records, jobs }) {
   }
 
   async function register(request) {
-    const { id, ownerId, hostId, workspace, model, effort, profile, prompt, scheduledAt, repeat, requiresExtendedPrompt } = request;
+    const { id, ownerId, hostId, workspace, model, effort, profile, workforceFullAccess, prompt, scheduledAt, repeat, requiresExtendedPrompt } = request;
     try {
       await records().insertOne({
         _id: id, ownerId, hostId, workspace, model, effort, profile, prompt, requiresExtendedPrompt,
+        ...(workforceFullAccess ? { workforceFullAccess: true } : {}),
         requestDigest: digest(request), repeatDays: repeat.days, total: repeat.count, remaining: repeat.count,
         nextAt: new Date(scheduledAt), occurrenceId: randomUUID(), state: "active", createdAt: new Date(),
       });
@@ -68,6 +69,7 @@ function createRecurrence({ records, jobs }) {
     const scope = { ownerId: host.ownerId, hostId: host._id };
     const available = {
       profile: { $in: host.profiles || ["read-only"] }, effort: { $in: host.efforts || [] },
+      ...(host.workforceFullAccess ? {} : { workforceFullAccess: { $ne: true } }),
       ...(host.extendedPrompts === true ? {} : { requiresExtendedPrompt: false }),
     };
     const waiting = await records().aggregate([
@@ -89,6 +91,7 @@ function createRecurrence({ records, jobs }) {
           sessionId: series.occurrenceId, parentId: null, workerRole: "direct",
           title: "Recurring " + series.workspace + " turn (" + (series.total - series.remaining + 1) + "/" + series.total + ")",
           workspace: series.workspace, model: series.model, effort: series.effort, profile: series.profile,
+          ...(series.workforceFullAccess ? { workforceFullAccess: true } : {}),
           prompt: series.prompt, requiresExtendedPrompt: series.requiresExtendedPrompt,
           scheduledAt: series.nextAt, status: "scheduled", createdAt: now, eventCount: 0, events: [],
         } }, { upsert: true }).catch((error) => { if (error.code !== 11000) throw error; });

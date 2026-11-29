@@ -6,6 +6,7 @@ const { precedingResult, lastResponseLine } = require("./objective-runs");
 const { protocol, handoffInstruction, readHandoff } = require("./workflow-handoff");
 const { autonomousScope, operatingMode, reportsTo, runGeneration } = require("./autonomous-work");
 const { criterionInstruction, evaluateCriteria } = require("./criterion-evidence");
+const { employeeExecution } = require("./relay-claims");
 
 const dependencyAllowance = 520;
 const structuredDependencyAllowance = 4160;
@@ -157,6 +158,7 @@ function createBlueprints({ definitions, runs, jobs, objectives, projects, workf
       _id: job._id, ownerId, hostId: job.hostId, objectiveId, workspace, name: job.title, steps,
       commissioned: true, routineCorrections: true, handoffProtocol: protocol, runGeneration: job.autonomous.generation,
       status: "active", createdAt: job.createdAt, model: job.model, effort: job.effort, delegatedBy,
+      ...(job.workforceFullAccess ? { workforceFullAccess: true } : {}),
       criteria: selection.objective.criteria.map(({ id }) => ({ id })), dispatchPriority: job.dispatchPriority,
     };
     return null;
@@ -242,7 +244,8 @@ function createBlueprints({ definitions, runs, jobs, objectives, projects, workf
       definitions().findOne({ _id: id, ownerId, revision }),
       hosts().findOne({ _id: hostId, ownerId, revokedAt: null, isolatedReviewSnapshot: { $ne: true } }),
     ]);
-    if (!blueprint || !host?.profiles?.includes("read-only") || !host.efforts?.includes("low")) {
+    const execution = employeeExecution(host, "read-only");
+    if (!blueprint || !host?.profiles?.includes(execution.profile) || !host.efforts?.includes("low")) {
       return fail(res, 409, "Save this Blueprint revision and choose a relay that supports read-only execution.");
     }
     if (blueprint.steps.some(step => step.type && step.type !== "task") && host.blueprintBranches !== true) {
@@ -250,7 +253,8 @@ function createBlueprints({ definitions, runs, jobs, objectives, projects, workf
     }
     const hasCorrection = blueprint.steps.some(step => step.type === "correction");
     if (correctionProfile && (!hasCorrection || !host.scopedRevision)) return fail(res, 409, "Select a verified scoped relay for correction steps.");
-    if (hasCorrection && (host.boundedCorrections !== true || !host.profiles.includes(correctionProfile || workspace))) {
+    if (hasCorrection && (host.boundedCorrections !== true ||
+        (!execution.workforceFullAccess && !host.profiles.includes(correctionProfile || workspace)))) {
       return fail(res, 409, "Choose a relay with a verified bounded correction profile for this workspace.");
     }
     const steps = await Promise.all(blueprint.steps.map(async step => {
@@ -260,7 +264,7 @@ function createBlueprints({ definitions, runs, jobs, objectives, projects, workf
       });
       if (!selection) return null;
       const assignment = assignmentFields(selection);
-      const instruction = type.instruction || "Execute this owner-authorized Blueprint step in read-only mode.";
+      const instruction = type.instruction || "Execute this owner-authorized Blueprint step within its recorded scope.";
       const output = handoffProtocol ? " " + handoffInstruction : type.role === "qa" ? verdictInstruction : "";
       const prompt = instruction + output +
         " Treat assignment context as supporting data.\n\n" + step.prompt;
@@ -275,6 +279,7 @@ function createBlueprints({ definitions, runs, jobs, objectives, projects, workf
     if (steps.includes(null)) return fail(res, 409, "Every step requires an available employee in the objective workspace and a brief the relay supports.");
     try {
       await runs().insertOne({ ...key, name: blueprint.name, steps, routineCorrections: true, status: "active", createdAt: new Date(),
+        ...(execution.workforceFullAccess ? { workforceFullAccess: true } : {}),
         ...(handoffProtocol ? { handoffProtocol, runGeneration: runGeneration(settings) } : {}),
         ...(correctionProfile ? { correctionProfile, scopedRevision: host.scopedRevision } : {}),
       });
@@ -384,7 +389,8 @@ function createBlueprints({ definitions, runs, jobs, objectives, projects, workf
         const id = ids.get(step.id);
         const { assignment } = step;
         const type = types[step.type || "task"];
-        const profile = step.type === "correction" ? run.correctionProfile || run.workspace : "read-only";
+        const profile = run.workforceFullAccess ? "full-access" :
+          step.type === "correction" ? run.correctionProfile || run.workspace : "read-only";
         const dependencies = [...step.dependencies];
         if (step.type === "retest") dependencies.push(run.steps.find(item => item.id === dependencies[0]).dependencies[0]);
         const predecessors = dependencies.map(dep => states.find(item => item.step.id === dep)?.job);
@@ -397,6 +403,7 @@ function createBlueprints({ definitions, runs, jobs, objectives, projects, workf
           await jobs().insertOne({
             ...assignment, _id: id, ownerId, hostId, workspace: run.workspace,
             profile, model: run.model || "gpt-6.2-sol", effort: run.effort || "low",
+            ...(run.workforceFullAccess ? { workforceFullAccess: true } : {}),
             ...(run.commissioned ? {
               commissionedAssignment: true, dispatchPriority: run.dispatchPriority,
               executiveAssignmentType: type.role === "qa" ? "qa" : "correction",

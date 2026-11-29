@@ -182,7 +182,7 @@ export const { redact } = diagnostics;
 
 export async function runWorker({ send, efforts, execute, token, signal, profiles, getUsage, getResources, mediaStorage,
   mediaOutput = false, artifactImport = false, boundedCorrections = false, browserVerification = false, employeeConversations = false, backgroundReviews = false,
-  relayVersion, supervised = false, isolatedReviewSnapshot = false, blueprintBranches = false, scopedRevision,
+  relayVersion, supervised = false, isolatedReviewSnapshot = false, blueprintBranches = false, scopedRevision, workforceFullAccess = false,
   draining = () => false, reportHeartbeat, getMissionPreflights, log = console.log }) {
   const instance = randomUUID();
   const mediaController = new AbortController();
@@ -249,7 +249,9 @@ export async function runWorker({ send, efforts, execute, token, signal, profile
     const peer = active.get(lane === "primary" ? "review" : "primary")?.job;
     const primary = lane === "primary" ? job : peer;
     const review = lane === "review" ? job : peer;
-    if (peer && (["scoped", "full-access"].includes(primary.profile) ||
+    const fullPair = workforceFullAccess && primary?.profile === "full-access" && review?.profile === "full-access" &&
+      primary.workforceFullAccess === true && review.workforceFullAccess === true;
+    if (peer && !fullPair && (["scoped", "full-access"].includes(primary.profile) || review.profile === "full-access" ||
         (review.blueprintTyped && primary.profile && primary.profile !== "read-only"))) {
       state.result = { status: "failed", error: "The claimed execution conflicts with an active local slot." };
       return;
@@ -305,6 +307,7 @@ export async function runWorker({ send, efforts, execute, token, signal, profile
             mediaUsage: mediaStorage?.latestUsage(),
             resources: getResources?.(),
             relayVersion, supervised, isolatedReviewSnapshot, blueprintBranches,
+            workforceFullAccess: workforceFullAccess && advertisedProfiles?.includes("full-access"),
             ...(getMissionPreflights ? { missionPreflights: getMissionPreflights() } : {}),
             ...(advertisedProfiles?.includes("scoped") ? { scopedRevision } : {}),
           });
@@ -320,7 +323,8 @@ export async function runWorker({ send, efforts, execute, token, signal, profile
           }
           reviewSupported = backgroundReviews && capabilities?.backgroundReviews === true;
           heartbeat = Date.now();
-          reportHeartbeat?.({ profiles: advertisedProfiles, backgroundReviews: reviewSupported, active: active.size, relayVersion, blueprintBranches });
+          reportHeartbeat?.({ profiles: advertisedProfiles, backgroundReviews: reviewSupported, active: active.size, relayVersion, blueprintBranches,
+            workforceFullAccess: workforceFullAccess && advertisedProfiles?.includes("full-access") });
         }
         await step("primary");
         if (reviewSupported || active.has("review")) await step("review");
@@ -413,6 +417,7 @@ export async function verifyMediaOutbox(exe, storage, workshopRoots) {
 }
 
 async function startWorker(draining = () => false) {
+  const workforceFullAccess = (process.env.OPERATIONS_WORKFORCE_FULL_ACCESS ?? process.env.OPERATIONS_FULL_ACCESS) === "1";
   const startup = phase => {
     if (process.connected && process.argv.includes("--supervised")) {
       process.send({ type: "startup", phase }, () => {});
@@ -464,7 +469,7 @@ async function startWorker(draining = () => false) {
     await refreshUsage(probe);
     console.log(`${version} · ChatGPT sign-in verified · ${model} (${efforts.join(", ")})`);
     console.log("Authorized workspaces:", ...Object.values(workspaces));
-    if (!isolatedRoot && process.env.OPERATIONS_FULL_ACCESS === "1") {
+    if (!isolatedRoot && (process.env.OPERATIONS_FULL_ACCESS === "1" || workforceFullAccess)) {
       try {
         const result = await probe.request("command/exec", {
           command: [process.execPath, "-e", "console.log('CW_FULL_ACCESS_READY')"],
@@ -563,6 +568,7 @@ async function startWorker(draining = () => false) {
     backgroundReviews: !!isolatedRoot || process.env.OPERATIONS_BACKGROUND_REVIEWS === "1",
     isolatedReviewSnapshot: !!isolatedRoot,
     blueprintBranches: !isolatedRoot,
+    workforceFullAccess: fullAccess && workforceFullAccess,
     scopedRevision,
     execute: async (job, record, signal, control, instance) => {
       const profile = job.profile || "read-only";
@@ -570,11 +576,14 @@ async function startWorker(draining = () => false) {
       const correction = job.workerRole === "correction";
       const scoped = profile === "scoped";
       const strictReadOnly = ["assignment", "employee-conversation"].includes(job.workerRole);
+      const workforceExecution = unrestricted && job.workforceFullAccess === true && workforceFullAccess;
       if ((isolatedRoot && (job.isolatedReview !== true || job.workerRole !== "assignment" || job.codexThreadId ||
           job.mediaInputs?.length || job.outputMedia || job.artifactImport || job.studioActions)) ||
-          (strictReadOnly && profile !== "read-only") ||
+          (job.workforceFullAccess && !workforceExecution) ||
+          (strictReadOnly && profile !== "read-only" && !workforceExecution) ||
           (job.workerRole === "employee-conversation" && !job.employeeContext) ||
-          (correction && profile !== job.workspace && !scoped) || !Object.hasOwn(workspaces, job.workspace) || job.model !== model || !efforts.includes(job.effort) ||
+          (correction && profile !== job.workspace && !scoped && !workforceExecution) ||
+          !Object.hasOwn(workspaces, job.workspace) || job.model !== model || !efforts.includes(job.effort) ||
           (unrestricted ? !fullAccess : profile !== "read-only" && ((!scoped && profile !== job.workspace) || !Object.hasOwn(editRoots, profile))) ||
           (scoped && job.scopedRevision !== scopedRevision) ||
           typeof job.prompt !== "string" || job.prompt.length > PROMPT_LIMIT || !job.prompt.isWellFormed() ||

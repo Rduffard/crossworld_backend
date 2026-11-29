@@ -6,6 +6,7 @@ function relayJobCapabilities(host, { extendedPrompts = true, artifactImport = t
     ...(host.boundedCorrections === true ? {} : { workerRole: { $ne: "correction" } }),
     ...(host.browserVerification === true ? {} : { browserVerification: { $ne: true } }),
     ...(host.blueprintBranches === true ? {} : { blueprintTyped: { $ne: true } }),
+    ...(host.workforceFullAccess === true ? {} : { workforceFullAccess: { $ne: true } }),
     ...(host.media === true ? {} : { mediaInputs: { $exists: false } }),
     ...(host.mediaOutput === true ? {} : { outputMedia: { $ne: true } }),
     ...(artifactImport && host.artifactImport === true ? {} : { artifactImport: { $exists: false } }),
@@ -17,4 +18,9 @@ function relayJobCapabilities(host, { extendedPrompts = true, artifactImport = t
   };
 }
 
-module.exports = { relayJobCapabilities };
+function employeeExecution(host, profile) {
+  return host?.workforceFullAccess === true && host.profiles?.includes("full-access")
+    ? { profile: "full-access", workforceFullAccess: true } : { profile };
+}
+
+module.exports = { relayJobCapabilities, employeeExecution };

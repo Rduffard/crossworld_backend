@@ -7,7 +7,8 @@ import { MongoClient } from "mongodb";
 import { startTestMongo } from "../support/mongo-fixture.mjs";
 import { createRouter } from "../../src/modules/operations/routes.js";
 
-test("Run admits mission-free implementation and independent QA, with bounded recovery and owner controls", async t => {
+for (const fullAccess of [false, true]) test("Run commissions independent workflows (" +
+  (fullAccess ? "Full Access" : "restricted profiles") + ")", async t => {
   const fixture = await startTestMongo(t);
   const client = await MongoClient.connect(fixture.uri);
   t.after(() => client.close());
@@ -151,13 +152,17 @@ test("Run admits mission-free implementation and independent QA, with bounded re
   assert.deepEqual(await approvals(), []);
   assert.equal((await objectives.findOne({ _id: objectiveId })).status, "completed");
 
-  await db.collection("operations_hosts").updateOne({ _id: hostId }, { $set: { blueprintBranches: true, extendedPrompts: true } });
+  await db.collection("operations_hosts").updateOne({ _id: hostId }, { $set: {
+    blueprintBranches: true, extendedPrompts: true,
+    ...(fullAccess ? { workforceFullAccess: true, profiles: ["read-only", "development", "full-access"] } : {}),
+  } });
   await objectives.updateOne({ _id: objectiveId }, {
     $set: { status: "active" }, $unset: { autonomousDelivery: "", autonomousVerification: "" },
     $inc: { revision: 1 },
   });
   const ownerTurn = randomUUID();
-  await jobs.insertOne({ _id: ownerTurn, ownerId, hostId, status: "queued", workspace: "development", profile: "read-only",
+  await jobs.insertOne({ _id: ownerTurn, ownerId, hostId, status: "queued", workspace: "development",
+    profile: fullAccess ? "full-access" : "read-only", ...(fullAccess ? { workforceFullAccess: true } : {}),
     studioTools: true, studioActor: actor, operatingGeneration: 0, sessionId: ownerTurn, workerRole: "direct", model: "fixture",
     effort: "low", prompt: "Owner conversation", events: [], eventCount: 0, dispatchPriority: -10, createdAt: new Date() });
   assert.equal((await claim({ lane: "review" }))._id, ownerTurn);
@@ -167,7 +172,7 @@ test("Run admits mission-free implementation and independent QA, with bounded re
   const claimWorkflow = () => claim({ extendedPrompts: true });
   const implementation = await claimWorkflow();
   assert.equal(implementation._id, commissioned.assignmentId);
-  assert.equal(implementation.profile, "development");
+  assert.equal(implementation.profile, fullAccess ? "full-access" : "development");
   assert.equal((await claim({ lane: "review" }))._id, ownerTurn);
   await finish(ownerTurn, "completed");
   const sync = (job, text, status = "completed") => send("/worker/jobs/" + job._id + "/sync", "POST", {
@@ -187,19 +192,25 @@ test("Run admits mission-free implementation and independent QA, with bounded re
   const automaticReview = await successor("qa");
   assert.equal(automaticReview.employeeId, reviewer._id);
   assert.equal(automaticReview.autonomous.sourceJobId, retried._id);
-  assert.equal((await claimWorkflow())._id, automaticReview._id);
+  const reviewClaim = await claimWorkflow();
+  assert.equal(reviewClaim._id, automaticReview._id);
+  assert.equal(reviewClaim.profile, fullAccess ? "full-access" : "read-only");
   await sync(automaticReview, criterionLine(secondCriterion) + "\n" + handoff({
     qaVerdict: "fail", nextAction: "correct", defects: ["Fixture defect"], remainingCriteria: [secondCriterion],
   }));
   assert.deepEqual((await objectives.findOne({ _id: objectiveId })).autonomousVerification.outstanding, [secondCriterion]);
   const automaticCorrection = await successor("correction");
   assert.equal(automaticCorrection.employeeId, engineer._id);
-  assert.equal((await claimWorkflow())._id, automaticCorrection._id);
+  const correctionClaim = await claimWorkflow();
+  assert.equal(correctionClaim._id, automaticCorrection._id);
+  assert.equal(correctionClaim.profile, fullAccess ? "full-access" : "development");
   await sync(automaticCorrection, handoff());
   const automaticRetest = await successor("qa");
   assert.equal(automaticRetest.employeeId, reviewer._id);
   assert.equal(automaticRetest.autonomous.sourceJobId, automaticCorrection._id);
-  assert.equal((await claimWorkflow())._id, automaticRetest._id);
+  const retestClaim = await claimWorkflow();
+  assert.equal(retestClaim._id, automaticRetest._id);
+  assert.equal(retestClaim.profile, fullAccess ? "full-access" : "read-only");
   await sync(automaticRetest, criterionLine() + "\n" + handoff({ qaVerdict: "pass" }));
   assert.equal((await approvals())[0].autonomousDelivery.qaJobId, automaticRetest._id);
   assert.equal((await db.collection("operations_blueprint_runs").findOne({ _id: implementation._id })).status, "completed");

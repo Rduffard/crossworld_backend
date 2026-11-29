@@ -123,6 +123,7 @@ async function reconcileAutonomous({ settings, ownerId, hostId, jobs, objectives
         "assignmentContext", "workspace", "profile", "model", "effort", "workerRole", "requiresExtendedPrompt",
         "executiveAssignmentType", "browserVerification", "delegatedBy", "dispatchPriority",
         "commissionedAssignment", "blueprintRunId", "blueprintRunGeneration", "blueprintStepId", "blueprintTyped",
+        "workforceFullAccess",
       ];
       const retry = Object.fromEntries(fields.filter(field => Object.hasOwn(job, field)).map(field => [field, job[field]]));
       await insertOnce(jobs(), {

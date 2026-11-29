@@ -26,7 +26,7 @@ const { reconcileParentContinuations } = require("./parent-continuation");
 const { createExecutiveService } = require("./executive-service");
 const { autonomousClaimFilter, autonomousScope, discardStoppedWork, migrateEndurance, operatingMode, operatingModes,
   reconcileAutonomous, reportsTo, runGeneration } = require("./autonomous-work");
-const { relayJobCapabilities } = require("./relay-claims");
+const { relayJobCapabilities, employeeExecution } = require("./relay-claims");
 const { createBlueprints } = require("./blueprints");
 const { validArtifactImport } = require("./media-artifacts");
 const { rateLimitObservation, usageHoldUntil, shouldSampleUsage, budgetStatus, dispatchStopped } = require("./usage");
@@ -402,12 +402,14 @@ function createRouter({
     const relayVersion = typeof req.body?.relayVersion === "string" && /^[a-f\d]{12}$/.test(req.body.relayVersion)
       ? req.body.relayVersion : null;
     const blueprintBranches = req.body?.blueprintBranches === true;
+    const workforceFullAccess = req.body?.workforceFullAccess === true;
     const scopedRevision = typeof req.body?.scopedRevision === "string" && /^[a-f\d]{64}$/.test(req.body.scopedRevision)
       ? req.body.scopedRevision : null;
     if (typeof browserVerification !== "boolean" || typeof isolatedReviewSnapshot !== "boolean" || typeof backgroundReviews !== "boolean" || typeof employeeConversations !== "boolean" || typeof extendedPrompts !== "boolean" || typeof boundedCorrections !== "boolean" || !uuid(instance) || !Array.isArray(efforts) || !efforts.length || efforts.length > 8 ||
         efforts.some((effort) => !["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].includes(effort)) ||
         !Array.isArray(supported) || supported.length > profiles.length || supported.some((entry) => !profiles.includes(entry)) ||
-        (supported.includes("scoped") && !scopedRevision)) {
+        (supported.includes("scoped") && !scopedRevision) ||
+        (workforceFullAccess && (!supported.includes("full-access") || isolatedReviewSnapshot))) {
       return reject(res, 400, "Invalid worker capabilities.");
     }
     const missionPreflights = observations(req.body?.missionPreflights ?? [], supported, scopedRevision);
@@ -429,7 +431,7 @@ function createRouter({
     const host = await hosts().findOneAndUpdate({
       _id: req.operationsHost._id, revokedAt: null,
       $or: [{ instance }, { lastSeen: { $lt: new Date(+now - leaseMs) } }, { lastSeen: null }],
-    }, { $set: { instance, efforts, profiles: supported, extendedPrompts, boundedCorrections, browserVerification, employeeConversations, backgroundReviews, isolatedReviewSnapshot, blueprintBranches, scopedRevision,
+    }, { $set: { instance, efforts, profiles: supported, extendedPrompts, boundedCorrections, browserVerification, employeeConversations, backgroundReviews, isolatedReviewSnapshot, blueprintBranches, scopedRevision, workforceFullAccess,
       media: req.body?.media === true, mediaVideoFrames: req.body?.media === true && req.body?.mediaVideoFrames === true,
       mediaOutput: req.body?.media === true && req.body?.mediaOutput === true && supported.includes("workshop"),
       artifactImport: req.body?.artifactImport === true && req.body?.mediaOutput === true && supported.includes("workshop"),
@@ -550,15 +552,18 @@ function createRouter({
         ...scope, activeHost: background ? scope.hostId : scope.hostId + ":review", instance,
         status: { $in: ["running", "cancelling"] }, leaseUntil: { $gt: new Date() },
       }, { projection: { workspace: 1, profile: 1, workerRole: 1, blueprintTyped: 1,
-        commissionedAssignment: 1, studioActor: 1, conversationActor: 1 } });
+        commissionedAssignment: 1, studioActor: 1, conversationActor: 1, workforceFullAccess: 1 } });
       const held = usageHoldUntil(req.operationsHost.usage);
       const ownerConversation = { profile: "read-only", executiveReview: { $ne: true }, missionId: null, $or: firstMateIdentity };
+      const fullOwnerConversation = { ...ownerConversation, profile: "full-access", workforceFullAccess: true };
+      const splitFullAccess = allocated && !held && req.operationsHost.workforceFullAccess === true;
+      const fullPair = splitFullAccess && other?.profile === "full-access" && other.workforceFullAccess === true;
       const splitCommissioned = allocated && !isolated && req.operationsHost.blueprintBranches === true &&
         !held && operatingMode(settings) === "run";
       const peerFirstMate = other?.profile === "read-only" &&
         (other.studioActor?.role === "first-mate" || other.conversationActor?.role === "first-mate");
       const sameWorkspaceRestriction = other && (!background || (other.profile && other.profile !== "read-only"));
-      if (background && (held || spansWorkspaces.includes(other?.profile))) return res.json(null);
+      if (background && (held || (spansWorkspaces.includes(other?.profile) && !fullPair))) return res.json(null);
       const missionJobs = background || held ? [] : await missions.eligible(scope.ownerId, req.operationsHost,
         req.body.missionPreflight === true);
       const firstMateBusy = !await ensureFirstMateIndex(scope.ownerId) || await jobs().findOne({
@@ -573,8 +578,7 @@ function createRouter({
           ...(held ? { reviewOf: { $exists: false }, seriesId: { $exists: false }, blueprintRunId: { $exists: false } } : {}),
           ...(held || !continuationEnabled ? { resumedFrom: { $exists: false } } : {}),
           ...(isolated ? { isolatedReview: true } : { isolatedReview: { $ne: true } }),
-          ...(background ? { profile: "read-only" }
-            : held ? { delegatedBy: { $exists: false } } : {}),
+          ...(!background && held ? { delegatedBy: { $exists: false } } : {}),
           $and: [
             ...capabilities,
             autonomousClaimFilter(executiveEnabled && !held ? settings : null),
@@ -583,22 +587,28 @@ function createRouter({
             ...(!background && allocated && !held ? [{ $or: [
               { delegatedBy: { $exists: false } },
               { "delegatedBy.scope": autonomousScope, workerRole: "correction" },
+              ...(splitFullAccess ? [{ workforceFullAccess: true }] : []),
               ...(splitCommissioned ? [{ commissionedAssignment: true, workerRole: "qa" }] : []),
             ] }] : []),
             ...(!background && splitCommissioned && !other ? [{ $nor: [ownerConversation] }] : []),
+            ...(!background && splitFullAccess && !other ? [{ $nor: [fullOwnerConversation] }] : []),
             ...(firstMateBusy ? [{ $nor: firstMateIdentity }] : []),
             ...(held || settings?.executivePaused === true || !executiveEnabled ? [{ executiveReview: { $ne: true } }] : []),
             { $or: [{ missionId: { $exists: false } }, { _id: { $in: missionJobs } }] },
             { $or: [{ candidateRetryAt: { $exists: false } }, { candidateRetryAt: { $lte: new Date() } }] },
-            ...(background ? [{ $or: [
+            ...(background && fullPair ? [fullOwnerConversation] : background ? [{ $or: [
+              ...(!other && splitFullAccess ? [fullOwnerConversation] : []),
+              { $and: [{ profile: "read-only" }, { $or: [
               { delegatedBy: { $exists: true }, workerRole: "assignment" },
               ...(!other?.profile || other.profile === "read-only" ? [{ blueprintTyped: true, workerRole: "qa",
                 ...(splitCommissioned ? { commissionedAssignment: { $ne: true } } : {}) }] : []),
               ...(splitCommissioned && (!other || other.commissionedAssignment || other.profile === "read-only")
                 ? [ownerConversation] : []),
+              ] }] },
             ] }] : []),
+            ...(!background && fullPair ? [{ profile: "full-access", workforceFullAccess: true }] : []),
             ...(!background && other?.blueprintTyped && other.workerRole === "qa" ? [{ profile: { $in: [null, "read-only"] } }] : []),
-            ...(sameWorkspaceRestriction ? [background ? { $or: [
+            ...(sameWorkspaceRestriction && !fullPair ? [background ? { $or: [
               { workspace: { $ne: other.workspace } },
               ...(splitCommissioned && other.commissionedAssignment ? [ownerConversation] : []),
             ] } : {
@@ -758,6 +768,7 @@ function createRouter({
       ...(job.permissionDiagnostics ? { permissionDiagnostics: job.permissionDiagnostics } : {}),
       ...(job.scopedRevision ? { scopedRevision: job.scopedRevision } : {}),
       ...(job.blueprintTyped ? { blueprintTyped: true } : {}),
+      ...(job.workforceFullAccess ? { workforceFullAccess: true } : {}),
       ...(job.browserVerification === true ? { browserVerification: true } : {}),
       ...(job.isolatedReview ? { isolatedReview: true } : {}),
       ...(job.studioTools === true ? { studioActions: true } : {}),
@@ -1428,7 +1439,7 @@ function createRouter({
   router.post(["/jobs", "/schedule", "/recurrence"], async (req, res) => {
     if (!workerEnabled) return reject(res, 423, "Worker execution is paused.");
     if (await inMaintenance()) return reject(res, 423, "New executions are paused for production maintenance.");
-    const { id, hostId, workspace: requestedWorkspace, model, effort, prompt, parentId, queue = false, profile = "read-only", scheduledAt, repeat, objectiveId, employeeId,
+    const { id, hostId, workspace: requestedWorkspace, model, effort, prompt, parentId, queue = false, profile: requestedProfile = "read-only", scheduledAt, repeat, objectiveId, employeeId,
       attachmentIds = [], includeProjectReferences = false, outputMedia = false, studioTools = false, recipientId, artifactImport } = req.body || {};
     const repeating = /^\/recurrence\/?$/i.test(req.path);
     const scheduling = repeating || /^\/schedule\/?$/i.test(req.path);
@@ -1442,12 +1453,17 @@ function createRouter({
       _id: recipientId, ownerId: owner(), kind: "employee", status: "available",
     }, { projection: { name: 1, role: 1, workspace: 1 } }) : null;
     const workspace = requestedWorkspace === undefined && (ordinary || parentId)
-      ? parent?.workspace || recipient?.workspace || (workspaces.includes(profile) ? profile : "development") : requestedWorkspace;
+      ? parent?.workspace || recipient?.workspace || (workspaces.includes(requestedProfile) ? requestedProfile : "development") : requestedWorkspace;
+    const host = uuid(hostId) && await hosts().findOne({ _id: hostId, ownerId: owner(), revokedAt: null });
+    const execution = parent?.workforceFullAccess ? { profile: parent.profile, workforceFullAccess: true }
+      : employeeExecution(!parentId && !outputMedia && (assigning || studioTools || recipientId || scheduling) ? host : null, requestedProfile);
+    const { profile } = execution;
     if (!uuid(id) || !uuid(hostId) || !workspaces.includes(workspace) || model !== "gpt-6.2-sol" ||
         (parentId != null && !uuid(parentId)) || (queue !== false && (queue !== true || !parentId)) ||
         (profile !== "read-only" && !spansWorkspaces.includes(profile) && profile !== workspace) ||
         (profile === "scoped" && scheduling) ||
-        (recipientId !== undefined && (!uuid(recipientId) || parentId || assigning || scheduling || studioTools || profile !== "read-only")) ||
+        (recipientId !== undefined && (!uuid(recipientId) || parentId || assigning || scheduling || studioTools ||
+          (profile !== "read-only" && !execution.workforceFullAccess))) ||
         (assigning && (scheduling || parentId || !uuid(objectiveId) || !uuid(employeeId))) ||
         (typeof studioTools !== "boolean" || (studioTools && (scheduling || assigning))) ||
         (typeof includeProjectReferences !== "boolean" || (includeProjectReferences && !assigning)) ||
@@ -1462,7 +1478,7 @@ function createRouter({
     if (invalid) return reject(res, 400, invalid);
     const manifest = artifactImport?.map(({ source, name, size, sha256 }) => ({ source, name, size, sha256 }));
     const seriesRequest = repeat && {
-      id, ownerId: owner(), hostId, workspace, model, effort, profile, prompt, scheduledAt,
+      id, ownerId: owner(), hostId, workspace, model, effort, ...execution, prompt, scheduledAt,
       repeat: { days: repeat.days, count: repeat.count }, requiresExtendedPrompt: prompt.length > LEGACY_PROMPT_LIMIT,
     };
     if (seriesRequest) {
@@ -1486,7 +1502,6 @@ function createRouter({
     if (scheduledAt !== undefined && scheduledAt <= Date.now()) {
       return reject(res, 400, "Select a future execution time.");
     }
-    const host = await hosts().findOne({ _id: hostId, ownerId: owner(), revokedAt: null });
     if (hostId === isolatedReviewHostId()) return reject(res, 409, "This device is reserved for isolated delegated reviews.");
     if (host?.missionOnly) return reject(res, 409, "This device is reserved for capability-authorized missions.");
     if (!host || (!queue && scheduledAt === undefined && !online(host)) || !host.efforts?.includes(effort) ||
@@ -1596,11 +1611,11 @@ function createRouter({
     if (parentId) await ensureIndexes();
     try {
       await jobs().insertOne({
-        _id: id, ownerId: owner(), hostId, workspace, profile, model, effort, prompt, ...inherited, ...assignment, ...studioScope,
+        _id: id, ownerId: owner(), hostId, workspace, ...execution, model, effort, prompt, ...inherited, ...assignment, ...studioScope,
         ...(scopedRevision ? { scopedRevision } : {}),
         ...(conversationActor ? { conversationActor, title: conversationActor.name } : {}),
         ...((studioScope?.studioActor?.role === "first-mate" || conversationActor?.role === "first-mate") &&
-          profile === "read-only" ? { dispatchPriority: -10 } : {}),
+          (profile === "read-only" || execution.workforceFullAccess) ? { dispatchPriority: -10 } : {}),
         ...(recipientId ? { requestedRecipientId: recipientId } : {}),
         ...(mediaInputs.length ? { mediaInputs } : {}),
         ...(outputMedia ? { outputMedia: true } : {}),
