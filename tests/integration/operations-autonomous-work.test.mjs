@@ -205,12 +205,24 @@ for (const fullAccess of [false, true]) test("Run commissions independent workfl
   const correctionClaim = await claimWorkflow();
   assert.equal(correctionClaim._id, automaticCorrection._id);
   assert.equal(correctionClaim.profile, fullAccess ? "full-access" : "development");
-  await sync(automaticCorrection, handoff());
-  const automaticRetest = await successor("qa");
+  const legacyHandoff = handoff({ qaVerdict: "pass" });
+  const blueprintRuns = db.collection("operations_blueprint_runs");
+  if (fullAccess) {
+    // Simulate the persisted state from before correction verdict normalization.
+    await finish(automaticCorrection._id, "completed", {
+      workflowHandoff: { status: "malformed" }, commissionedOutcome: "blocked",
+      events: [{ view: "response", text: legacyHandoff }], eventCount: 1,
+    });
+    await blueprintRuns.updateOne({ _id: implementation._id }, { $set: { status: "blocked" } });
+  } else {
+    await sync(automaticCorrection, legacyHandoff);
+  }
+  const retestClaim = await claimWorkflow();
+  assert.ok(retestClaim, "A completed correction queues a retest");
+  assert.equal((await jobs.findOne({ _id: automaticCorrection._id })).workflowHandoff.value?.qaVerdict, null);
+  const automaticRetest = await jobs.findOne({ _id: retestClaim._id });
   assert.equal(automaticRetest.employeeId, reviewer._id);
   assert.equal(automaticRetest.autonomous.sourceJobId, automaticCorrection._id);
-  const retestClaim = await claimWorkflow();
-  assert.equal(retestClaim._id, automaticRetest._id);
   assert.equal(retestClaim.profile, fullAccess ? "full-access" : "read-only");
   await sync(automaticRetest, criterionLine() + "\n" + handoff({ qaVerdict: "pass" }));
   assert.equal((await approvals())[0].autonomousDelivery.qaJobId, automaticRetest._id);

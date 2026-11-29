@@ -66,7 +66,7 @@ Set `authority: null` to revoke further delegation under this setting. The grant
 Mate, specify a capability ceiling, and have an owner-gated completion step. The owner can renew
 a specific expired or blocked grant through the same endpoint with `action: "renew"` and `endsAt`.
 
-The scheduled First Mate uses the mission tool to list available grants, renew an expired window
+During an Operations event or owner conversation, First Mate can use the mission tool to inspect grants, renew an expired window
 within the ceiling, and revise the pending plan. Commissioned steps require named direct reports
 and fixed restricted routes. Corrections that replace a failed dependency require a separate
 reviewer. Request an owner decision on a ready approval step with `request-approval`. The owner

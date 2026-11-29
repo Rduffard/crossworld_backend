@@ -141,7 +141,9 @@ function createBlueprints({ definitions, runs, jobs, objectives, projects, workf
     for (const step of steps.slice(1)) {
       const qa = types[step.type].role === "qa";
       step.name = job.title + " · " + step.type;
-      step.prompt = [bounds, types[step.type].instruction, qa && criterionInstruction, handoffInstruction,
+      step.prompt = [bounds, step.type === "correction"
+        ? "Apply only the actionable defects from independent QA within the original brief. Preserve unrelated work. Report qaVerdict null."
+        : types[step.type].instruction, qa && criterionInstruction, handoffInstruction,
         "Original commissioned brief (bounds all work):", job.prompt].filter(Boolean).join("\n\n");
       if (step.prompt.length + step.assignment.assignmentContext.length + 80 +
           structuredDependencyAllowance * (step.type === "review" ? 1 : 2) > hostLimit(host)) {
@@ -331,6 +333,26 @@ function createBlueprints({ definitions, runs, jobs, objectives, projects, workf
         await jobs().updateOne({ _id, ownerId, hostId }, { $unset: { commissionedWorkflow: "" } });
       }
     }
+    // Recover completed corrections rejected for echoing a QA verdict.
+    if (operatingMode(settings) === "run") {
+      const generation = runGeneration(settings);
+      const recoverable = jobs().find({
+        ownerId, hostId, blueprintRunGeneration: generation, commissionedAssignment: true,
+        workerRole: "correction", executiveAssignmentType: "correction", status: "completed",
+        "workflowHandoff.status": "malformed", commissionedOutcome: "blocked",
+      });
+      for await (const job of recoverable) {
+        const value = await readHandoff(job, eventBatches(), { qa: false, correction: true });
+        if (!value || value.nextAction !== "advance") continue;
+        const key = { _id: job.blueprintRunId, ownerId, hostId, runGeneration: generation, commissioned: true };
+        const reopened = await runs().updateOne({ ...key, status: "blocked" },
+          { $set: { status: "active" }, $unset: { finishedAt: "" } });
+        if (reopened.matchedCount || await runs().findOne({ ...key, status: "active" })) {
+          await jobs().updateOne({ _id: job._id, ownerId, "workflowHandoff.status": "malformed" },
+            { $set: { workflowHandoff: { status: "valid", value } }, $unset: { commissionedOutcome: "" } });
+        }
+      }
+    }
     const active = await runs().find({ ...scope, $or: [
       { handoffProtocol: { $ne: protocol } },
       ...(operatingMode(settings) === "run" ? [{ handoffProtocol: protocol, runGeneration: runGeneration(settings) }] : []),
@@ -347,7 +369,7 @@ function createBlueprints({ definitions, runs, jobs, objectives, projects, workf
         if (!["recording verdict", "recording handoff"].includes(state)) continue;
         const structured = state === "recording handoff";
         const qa = types[step.type || "task"].role === "qa";
-        const value = structured ? await readHandoff(job, eventBatches(), { qa }) : null;
+        const value = structured ? await readHandoff(job, eventBatches(), { qa, correction: run.commissioned && step.type === "correction" }) : null;
         let verdict = structured ? value?.qaVerdict || "unverified" :
           verdicts.get(await lastResponseLine(job, eventBatches())) || "unverified";
         if (qa && run.commissioned && verdict === "pass" &&

@@ -14,7 +14,7 @@ const handoffInstruction = 'End with one compact line prefixed WORKFLOW_HANDOFF 
   'Correct requires failed QA with evidence, remaining criteria and actionable defects, with no dependencies or intervention. ' +
   'Use blocked and escalate for unavailable evidence or external restrictions; use unverified for blocked QA.';
 
-function parseHandoff(line, { qa }) {
+function parseHandoff(line, { qa, correction = false }) {
   if (!line?.startsWith(prefix) || line.length > 4096) return null;
   let value;
   try {
@@ -29,6 +29,8 @@ function parseHandoff(line, { qa }) {
         !value[field].every(item => typeof item === "string" && item.trim() && item.isWellFormed() &&
           item.length <= 180 && ![...item].some(character => character.charCodeAt(0) < 32))) return null;
   }
+  // Only independent QA owns a verdict. Some correction workers echo it.
+  if (!qa && correction && value.qaVerdict === "pass") value.qaVerdict = null;
   const { outcome, qaVerdict, evidence, remainingCriteria, nextAction, defects, dependencies, intervention } = value;
   if (!["none", "executive", "owner"].includes(intervention)) return null;
   if (outcome === "blocked" && nextAction === "escalate" && qaVerdict === (qa ? "unverified" : null) &&

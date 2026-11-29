@@ -8,7 +8,6 @@ const { autonomousClaimFilter, operatingMode, runGeneration } = require("./auton
 
 const wakeInterval = 2 * 60_000;
 const defaultReconcileInterval = 5 * 60_000;
-const periodicPlanningInterval = 60 * 60_000;
 const recentLimit = 500;
 const conditionsPerReview = 40;
 const inFlight = ["queued", "running", "cancelling"];
@@ -163,10 +162,9 @@ function createExecutiveService({
     const notified = eventVersion > (checkpoint?.eventVersion ?? 0);
     const due = safetyNet && reconcileInterval > 0 &&
       now - (+checkpoint?.checkedAt || 0) >= reconcileInterval;
-    const periodicPlanning = autonomous && safetyNet && state && now - lastActivity >= periodicPlanningInterval;
     const recoverReview = autonomous && ["failed", "interrupted"].includes(previous?.status) &&
       state.reservation.operatingGeneration === runGeneration(settings) && !state.reservation.recovery;
-    if (state && checkpoint && !notified && !due && !recoverReview && !periodicPlanning &&
+    if (state && checkpoint && !notified && !due && !recoverReview &&
         !checkpoint.pendingConditions?.length && !checkpoint.moreAssignments) return;
 
     // Drain persisted batches before discovery so a backlog cannot overflow the checkpoint.
@@ -201,7 +199,7 @@ function createExecutiveService({
       "executiveService.reservation.id": state?.reservation?.id || { $exists: false },
       "executiveWatchtower.version": checkpoint?.version ?? { $exists: false },
     };
-    if (state && !changed.length && !recoverReview && !periodicPlanning && (!autonomous || checkpoint?.operatingGeneration === runGeneration(settings))) {
+    if (state && !changed.length && !recoverReview && (!autonomous || checkpoint?.operatingGeneration === runGeneration(settings))) {
       await dispatch().updateOne(reservationGuard, { $set: { executiveWatchtower: nextCheckpoint } });
       return;
     }
@@ -218,15 +216,13 @@ function createExecutiveService({
     const last = previous ? await precedingResult(previous, eventBatches(), { limit: 1800 }) : "";
     const ordinaryWork = autonomous ? [
       "BEDROCK is in Run. Call coordinate_studio_mission with action assign, objectiveId, employeeId, assignmentKey, assignmentType and instruction. Omit grantId. Use a fresh assignmentKey for each new execution on the objective. Reuse that key only to resend the identical request. Use an active project objective and an employee in your reporting chain in that project workspace. Use implementation for both development and workshop production. Missions and Blueprints are optional.",
-      "Read each objective's existing assignments and verdicts before dispatch. The commissioned workflow handles routine QA, correction and retest. Leave workflow-managed work to its recorded employees and inspect blocked outcomes for decisions. For legacy assignments or research without a workflow, commission independent QA using the completed source ID. Use historical mission results as evidence in the instruction. Skip verified objectives and continue past owner-gated work. Preserve all approval and production promotion gates.",
+      "Read each objective's existing assignments and verdicts before dispatch. The commissioned workflow handles routine QA, correction and retest. Leave workflow-managed work to its recorded employees and inspect blocked outcomes for decisions. For legacy assignments or research without a workflow, commission independent QA using the completed source ID. Skip verified objectives and continue past owner-gated work. Preserve all approval and production promotion gates.",
       "Preserve relay and controller reliability first. Next, delegate outstanding functional defects and prioritize visible, cohesive Operations workflows. Ask for rendered evidence, screenshots and a demonstrated user workflow where applicable.",
-      "Use migrated ENDURANCE objectives where they serve these priorities. Commission fresh isolated verification when current evidence can satisfy a prerequisite. If an automatic retry failed or was interrupted, diagnose the cause and commission a new attempt with retryJobId. When the integrated demonstration's prerequisites have independent QA, commission the demonstration for owner acceptance.",
-      periodicPlanning && "This is a periodic planning review. Check for useful next work across active projects, including previously blocked objectives that can now advance. If no existing objective can advance, identify a concrete improvement aligned with an active project's goals and prepare one objective proposal if an equivalent objective or pending proposal does not already exist.",
     ] : [];
     const instructions = [
-      "Run an executive review using the existing Operations records and supported studio tools.",
+      "Respond to the new Operations conditions below. Advance current production and close routine blockers within existing authority.",
       ...ordinaryWork,
-      "Inspect active objectives, owner decisions and relay limits. Check existing work and dependencies before delegating. Continue unrelated authorized work when an assignment is already registered, waiting on prerequisites or pending a decision.",
+      "Use the listed conditions and current owner priorities. Diagnose failures and retry eligible assignments with retryJobId. Keep owner conversations available for creative discussion while workers execute.",
       !autonomous && "Inspect mission results and recover eligible blocked steps using recorded delegation and independent evidence.",
       !autonomous && "Inspect the exact grant and revision using the identifiers below. Register eligible standalone grants. When the relay exposes recover, use it for a step whose recorded retry authorization applies. Use renew within recorded standing authority and revise to commission named work within the grant capability ceiling. Record concrete owner decisions with request-approval at a ready gate.",
       "For a release, inspect the exact candidate, independent verdict and pending approval gates. Prefer independent verification of the integrated release when its exact revisions are available. Commission corrections and independent verification before advancing the owner gate. Record unavailable actions and required owner decisions with their Operations links. Preserve protected approval gates and separate final acceptance.",
@@ -241,7 +237,7 @@ function createExecutiveService({
       LEGACY_PROMPT_LIMIT - instructions.length - heading.length);
     const id = randomUUID();
     const next = { hostId: host._id, sessionId: state?.sessionId || id, reservation: {
-      id, at: new Date(now), trigger: !state ? "enrollment" : notified ? "event" : periodicPlanning ? "periodic-planning" : "reconciliation",
+      id, at: new Date(now), trigger: !state ? "enrollment" : notified ? "event" : "reconciliation",
       actor: { id: actors[0]._id, name: actors[0].name, role: "first-mate" },
       model: source.model, workspace: source.workspace, effort: effortFor(host), prompt, outcomeReceipts: true,
       execution: employeeExecution(host, "read-only"),

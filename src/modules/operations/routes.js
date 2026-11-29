@@ -24,7 +24,7 @@ const { createStudioActions, operationsReviewId } = require("./studio-actions");
 const { createObjectiveRuns, precedingResult, deliveryQaEvidence, responseMarker } = require("./objective-runs");
 const { reconcileParentContinuations } = require("./parent-continuation");
 const { createExecutiveService } = require("./executive-service");
-const { autonomousClaimFilter, autonomousScope, discardStoppedWork, migrateEndurance, operatingMode, operatingModes,
+const { autonomousClaimFilter, autonomousScope, discardStoppedWork, operatingMode, operatingModes,
   reconcileAutonomous, reportsTo, runGeneration } = require("./autonomous-work");
 const { relayJobCapabilities, employeeExecution } = require("./relay-claims");
 const { createBlueprints } = require("./blueprints");
@@ -353,11 +353,6 @@ function createRouter({
         dispatch().findOne({ _id: ownerId }),
         hosts().find({ ownerId, revokedAt: null, isolatedReviewSnapshot: { $ne: true } }).toArray(),
       ]);
-      if (executiveEnabled && operatingMode(settings) === "run" && !settings.enduranceMigratedAt &&
-          await migrateEndurance({ ownerId, records: missionRecords, objectives, projects })) {
-        await dispatch().updateOne({ _id: ownerId, enduranceMigratedAt: { $exists: false } },
-          { $set: { enduranceMigratedAt: new Date() } });
-      }
       relayCount = relays.length;
       onlineRelays = relays.filter(host => online(host)).length;
       const results = await Promise.allSettled(relays.map(host =>

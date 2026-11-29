@@ -58,7 +58,7 @@ const studioBriefingTool = {
 const studioMissionTool = {
   type: "function",
   name: "coordinate_studio_mission",
-  description: "In autonomous Run mode, use assign for routine work on active project objectives and omit grantId. Use sourceJobId for independent review or correction. For explicit mission actions, inspect the grant, use its recorded authority for recovery, revision or renewal, and request-approval at a ready owner gate. Use release-status for the relay release inventory.",
+  description: "In autonomous Run mode, use assign for routine work on active project objectives and omit grantId. Use sourceJobId for independent review or correction of standalone work. Commissioned workflows schedule their own review, correction, and retest. For explicit mission actions, inspect the grant, use its recorded authority for recovery, revision or renewal, and request-approval at a ready owner gate. Use release-status for the relay release inventory.",
   inputSchema: {
     type: "object",
     properties: {
@@ -71,7 +71,7 @@ const studioMissionTool = {
       assignmentType: { type: "string", enum: ["implementation", "research", "qa", "browser"] },
       instruction: { type: "string", maxLength: 2200 },
       sourceJobId: { type: "string" },
-      retryJobId: { type: "string", description: "Failed or interrupted automatic retry of the same assignment in the current Run. Allows one commissioned retry for the original assignee." },
+      retryJobId: { type: "string", description: "Failed or interrupted automatic retry of an eligible standalone assignment in the current Run. Workflow-managed steps advance and retry within their workflow." },
       endsAt: { type: "string", description: "New operating window end as an ISO 8601 timestamp." },
       step: { type: "string", description: "The blocked step key for a delegated recovery." },
       resolution: { type: "string", maxLength: 800, description: "How to resolve the blocker within the step's existing authority." },

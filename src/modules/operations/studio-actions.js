@@ -217,7 +217,7 @@ function createStudioActions({ proposals, jobs, projects, objectives, workforce,
         return fail(res, 403, "Choose a completed assignment on this objective in its workspace, performed by a different employee. Historical mission results can be supplied as evidence in the instruction.");
       }
       if (source.commissionedAssignment) return fail(res, 409,
-        "The existing workflow owns correction and retest for this source. Use a new assignment key to start a separate execution.");
+        "The existing workflow schedules its own correction and independent retest. Inspect the workflow for its current step or blocker.");
       if (correction && !await responseMarker(source, eventBatches(), "QA_VERDICT: FAIL") &&
           !await responseMarker(source, eventBatches(), "QA_VERDICT: UNVERIFIED")) {
         return fail(res, 403, "Correction requires independent QA that ended in FAIL or UNVERIFIED.");

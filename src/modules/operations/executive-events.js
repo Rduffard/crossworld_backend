@@ -62,7 +62,7 @@ async function actionableGrants({ ownerId, host, coordinator, now, records, jobs
 async function unattendedObjectives(objectives, ownerId, now) {
   if (!objectives) return [];
   return objectives().aggregate([
-    { $match: { ownerId, status: "active", $expr: { $ne: [{ $ifNull: [objectiveRevisionValue, "initial"] },
+    { $match: { ownerId, status: "active", autonomousMigration: { $exists: false }, $expr: { $ne: [{ $ifNull: [objectiveRevisionValue, "initial"] },
       { $ifNull: ["$executivePlanningObservedRevision", false] }] }, criteria: { $elemMatch: { "review.decision": { $ne: "accepted" } } } } },
     { $sort: { updatedAt: -1, _id: 1 } },
     { $lookup: {

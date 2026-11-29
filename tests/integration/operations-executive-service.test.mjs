@@ -577,6 +577,5 @@ test("objective discovery replays receipts across restart using numeric revision
   await collections.dispatch().updateOne({ _id: host.ownerId }, { $set: { executivePaused: false } });
   await Promise.all([restart().reconcile(host, { safetyNet: true }), restart().reconcile(host, { safetyNet: true })]);
   const planning = await collections.jobs().find({ executiveTrigger: "periodic-planning" }).toArray();
-  assert.equal(planning.length, 1);
-  assert.match(planning[0].prompt, /prepare one objective proposal/);
+  assert.equal(planning.length, 0);
 });
