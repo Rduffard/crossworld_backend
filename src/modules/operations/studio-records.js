@@ -12,7 +12,7 @@ const definitions = {
   projects: { source: "projects", fields: ["name", "description", "workspace", "status", "revision"],
     workspace: "projects", record: "project" },
   objectives: { source: "objectives", fields: ["title", "projectId", "priority", "status", "criteria", "revision",
-    "instruction", "autonomousMigration", "autonomousDelivery"],
+    "instruction", "autonomousMigration", "autonomousDelivery", "autonomousVerification"],
     scope: ["projectId"], workspace: "objectives", record: "objective" },
   knowledge: { source: "knowledge", filter: { status: { $in: knowledgeStatuses } }, allowedStatuses: knowledgeStatuses,
     fields: ["title", "projectId", "kind", "summary", "source", "author", "status", "memoryKind", "createdAt", "updatedAt"],

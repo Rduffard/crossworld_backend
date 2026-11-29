@@ -20,7 +20,7 @@ function assignmentFields({ objective, employee, project }, context = {}) {
     assigneeName: employee.name, title: objective.title,
     ...(project ? { projectId: project._id } : {}),
     assignmentContext: "\n\nOwner-provided assignment context (JSON): " + JSON.stringify({
-      objective: objective.title, instruction: objective.instruction, criteria: objective.criteria.map(({ text }) => text),
+      objective: objective.title, instruction: objective.instruction, criteria: objective.criteria.map(({ id, text }) => ({ id, text })),
       employee: employee.name, responsibilities: employee.responsibilities, employeeInstructions: employee.instructions,
       ...(project ? { project: project.name, projectInstructions: project.instructions } : {}),
       ...context,

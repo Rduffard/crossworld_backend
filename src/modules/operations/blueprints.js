@@ -4,7 +4,8 @@ const { assignmentFields, resolveAssignment } = require("./assignments");
 const { LEGACY_PROMPT_LIMIT } = require("./prompt-limits");
 const { precedingResult, lastResponseLine } = require("./objective-runs");
 const { protocol, handoffInstruction, readHandoff } = require("./workflow-handoff");
-const { operatingMode, runGeneration } = require("./autonomous-work");
+const { autonomousScope, operatingMode, reportsTo, runGeneration } = require("./autonomous-work");
+const { criterionInstruction, evaluateCriteria } = require("./criterion-evidence");
 
 const dependencyAllowance = 520;
 const structuredDependencyAllowance = 4160;
@@ -21,6 +22,7 @@ const uuid = value => typeof value === "string" && /^[a-f\d]{8}(?:-[a-f\d]{4}){3
 const text = (value, max) => typeof value === "string" && value.isWellFormed() && value.trim() && value.length <= max;
 const toJobId = (run, step) => createHash("sha256").update(run + ":" + step).digest("hex").slice(0, 32)
   .replace(/^(........)(....)(....)(....)(............)$/, "$1-$2-$3-$4-$5");
+const stepJobId = (run, step) => run.commissioned && step === run.steps[0].id ? run._id : toJobId(run._id, step);
 
 function definition(input) {
   if (!text(input?.name, 120) || !Array.isArray(input.steps) || !input.steps.length || input.steps.length > 12) return null;
@@ -72,10 +74,10 @@ function definition(input) {
 }
 
 function stepStates(run, executions) {
-  const byJob = new Map(executions.map(job => [job._id, job]));
+  const byJob = new Map(executions.map(job => [job.blueprintStepId || job._id, job]));
   const states = new Map();
   for (const step of run.steps) {
-    const job = byJob.get(toJobId(run._id, step.id));
+    const job = byJob.get(step.id) || byJob.get(stepJobId(run, step.id));
     const approval = run.approvals?.[step.id]?.decision;
     const correction = run.steps.find(item => item.type === "correction" && item.dependencies.includes(step.id));
     const [dependency] = step.dependencies.map(id => states.get(id));
@@ -105,6 +107,60 @@ function stepStates(run, executions) {
 function createBlueprints({ definitions, runs, jobs, objectives, projects, workforce, hosts, dispatch, owner, workerEnabled, inMaintenance, hostLimit, eventBatches }) {
   const router = express.Router();
   const fail = (res, status, message) => res.status(status).json({ message });
+
+  async function commission(job, host, selection) {
+    const { ownerId, workspace, objectiveId, employeeId, delegatedBy } = job;
+    const candidates = workforce().find({
+      ownerId, workspace, kind: "employee", role: "qa", status: "available", _id: { $ne: employeeId },
+    }).sort({ _id: 1 });
+    let reviewer;
+    for await (const candidate of candidates) {
+      if (!Number.isSafeInteger(candidate.revision) ||
+          !await reportsTo(workforce, ownerId, candidate, delegatedBy.employeeId)) continue;
+      const restriction = await workforce().findOne({
+        ownerId, kind: "project-assignment", employeeId: candidate._id, projectId: job.projectId,
+        objectiveId, status: { $ne: "assigned" },
+      });
+      if (!restriction) {
+        reviewer = candidate;
+        break;
+      }
+    }
+    if (!reviewer) return "Choose an available independent QA employee in the reporting chain and workspace.";
+    const reviewAssignment = assignmentFields({ ...selection, employee: reviewer });
+    const workAssignment = assignmentFields(selection);
+    const [task, review, correction, retest] = Object.keys(types).map(type => toJobId(job._id, type));
+    const bounds = "Stay within the original commissioned scope and Operations profile. Do not commit, push, deploy, publish, promote production art, or accept the objective.";
+    const steps = [
+      { id: task, type: "task", name: job.title, dependencies: [] },
+      { id: review, type: "review", dependencies: [task], assignment: reviewAssignment, revision: reviewer.revision },
+      { id: correction, type: "correction", dependencies: [review, task], assignment: workAssignment, revision: delegatedBy.employeeRevision },
+      { id: retest, type: "retest", dependencies: [correction], assignment: reviewAssignment, revision: reviewer.revision },
+    ];
+    for (const step of steps.slice(1)) {
+      const qa = types[step.type].role === "qa";
+      step.name = job.title + " · " + step.type;
+      step.prompt = [bounds, types[step.type].instruction, qa && criterionInstruction, handoffInstruction,
+        "Original commissioned brief (bounds all work):", job.prompt].filter(Boolean).join("\n\n");
+      if (step.prompt.length + step.assignment.assignmentContext.length + 80 +
+          structuredDependencyAllowance * (step.type === "review" ? 1 : 2) > hostLimit(host)) {
+        return "The relay prompt limit cannot accommodate the commissioned workflow and its dependency evidence.";
+      }
+    }
+    job.prompt += "\n\n" + handoffInstruction;
+    job.blueprintTyped = true;
+    job.commissionedAssignment = true;
+    job.blueprintRunId = job._id;
+    job.blueprintStepId = task;
+    job.blueprintRunGeneration = job.autonomous.generation;
+    job.commissionedWorkflow = {
+      _id: job._id, ownerId, hostId: job.hostId, objectiveId, workspace, name: job.title, steps,
+      commissioned: true, routineCorrections: true, handoffProtocol: protocol, runGeneration: job.autonomous.generation,
+      status: "active", createdAt: job.createdAt, model: job.model, effort: job.effort, delegatedBy,
+      criteria: selection.objective.criteria.map(({ id }) => ({ id })), dispatchPriority: job.dispatchPriority,
+    };
+    return null;
+  }
   router.get("/", async (_req, res) => {
     const ownerId = owner();
     const [blueprints, recent, employees, availableObjectives, devices] = await Promise.all([
@@ -115,11 +171,12 @@ function createBlueprints({ definitions, runs, jobs, objectives, projects, workf
       objectives().find({ ownerId, status: "active" }, { projection: { title: 1 } }).sort({ title: 1 }).limit(100).toArray(),
       hosts().find({ ownerId, revokedAt: null, isolatedReviewSnapshot: { $ne: true } }, { projection: { label: 1, profiles: 1 } }).limit(30).toArray(),
     ]);
-    const ids = recent.flatMap(run => run.steps.map(step => toJobId(run._id, step.id)));
-    const executions = await jobs().find({ ownerId, _id: { $in: ids } },
-      { projection: { status: 1, blueprintVerdict: 1, workflowHandoff: 1 } }).toArray();
+    const executions = await jobs().find({ ownerId, blueprintRunId: { $in: recent.map(run => run._id) } },
+      { projection: { status: 1, blueprintRunId: 1, blueprintStepId: 1, blueprintVerdict: 1, workflowHandoff: 1,
+        "autonomous.retryOf": 1 } }).toArray();
+    executions.sort((first, second) => Number(!!first.autonomous?.retryOf) - Number(!!second.autonomous?.retryOf));
     res.json({ blueprints, employees, objectives: availableObjectives, devices, runs: recent.map(run => ({
-      ...run, steps: stepStates(run, executions).map(({ step, state, job }) => ({
+      ...run, steps: stepStates(run, executions.filter(job => job.blueprintRunId === run._id)).map(({ step, state, job }) => ({
         ...step, approval: run.approvals?.[step.id], jobId: job?._id || null, verdict: job?.blueprintVerdict,
         handoff: job?.workflowHandoff,
         status: ["ready", "waiting"].includes(state) && run.status === "blocked" ? "blocked" :
@@ -256,21 +313,42 @@ function createBlueprints({ definitions, runs, jobs, objectives, projects, workf
   async function reconcile({ ownerId, hostId }, settings) {
     const scope = { ownerId, hostId, status: "active" };
     if (runGeneration(settings) > 0) await discardStoppedRuns({ ownerId, hostId }, runGeneration(settings));
+    if (operatingMode(settings) === "run") {
+      const commissions = await jobs().find({ ownerId, hostId, blueprintRunGeneration: runGeneration(settings),
+        commissionedWorkflow: { $exists: true },
+      }, { projection: { commissionedWorkflow: 1 } }).sort({ createdAt: 1, _id: 1 }).limit(20).toArray();
+      for (const { _id, commissionedWorkflow } of commissions) {
+        try {
+          await runs().updateOne({ _id, ownerId }, { $setOnInsert: commissionedWorkflow }, { upsert: true });
+        } catch (error) {
+          if (error.code !== 11000 || !await runs().findOne({ _id, ownerId })) throw error;
+        }
+        await jobs().updateOne({ _id, ownerId, hostId }, { $unset: { commissionedWorkflow: "" } });
+      }
+    }
     const active = await runs().find({ ...scope, $or: [
       { handoffProtocol: { $ne: protocol } },
       ...(operatingMode(settings) === "run" ? [{ handoffProtocol: protocol, runGeneration: runGeneration(settings) }] : []),
     ] }).sort({ lastCheckedAt: 1, createdAt: 1 }).limit(20).toArray();
     for (const run of active) {
-      const ids = new Map(run.steps.map(step => [step.id, toJobId(run._id, step.id)]));
+      const ids = new Map(run.steps.map(step => [step.id, stepJobId(run, step.id)]));
       const executions = await jobs().find({ ownerId, blueprintRunId: run._id },
-        { projection: { status: 1, workerRole: 1, eventCount: 1, events: 1, blueprintVerdict: 1, workflowHandoff: 1 } }).toArray();
+        { projection: { status: 1, workerRole: 1, eventCount: 1, events: 1, blueprintVerdict: 1, workflowHandoff: 1,
+          blueprintStepId: 1, runAuthorizedAt: 1, autonomous: 1 } }).toArray();
+      if (run.commissioned) {
+        executions.sort((first, second) => Number(!!first.autonomous?.retryOf) - Number(!!second.autonomous?.retryOf));
+      }
       for (const { job, step, correction, state } of stepStates(run, executions)) {
         if (!["recording verdict", "recording handoff"].includes(state)) continue;
         const structured = state === "recording handoff";
         const qa = types[step.type || "task"].role === "qa";
         const value = structured ? await readHandoff(job, eventBatches(), { qa }) : null;
-        const verdict = structured ? value?.qaVerdict || "unverified" :
+        let verdict = structured ? value?.qaVerdict || "unverified" :
           verdicts.get(await lastResponseLine(job, eventBatches())) || "unverified";
+        if (qa && run.commissioned && verdict === "pass" &&
+            evaluateCriteria(run.criteria, await lastResponseLine(job, eventBatches(), 1)).status !== "verified") {
+          verdict = "unverified";
+        }
         const values = qa ? { blueprintVerdict: verdict } : {};
         if (structured) values.workflowHandoff = value ? { status: "valid", value } : { status: "malformed" };
         if (verdict === "fail" && correction && !run.routineCorrections) {
@@ -282,12 +360,20 @@ function createBlueprints({ definitions, runs, jobs, objectives, projects, workf
         if (saved.matchedCount) Object.assign(job, values);
       }
       const states = stepStates(run, executions);
+      if (run.commissioned && states.some(({ job }) => job?.runAuthorizedAt &&
+          ["failed", "interrupted"].includes(job.status) && job.autonomous.attempt === 0 && !job.autonomous.reconciledAt)) continue;
       const independentWork = run.handoffProtocol === protocol && states.some(item =>
         ["ready", "queued", "running", "cancelling", "awaiting approval", "recording handoff"].includes(item.state));
       const terminal = !independentWork && states.some(item => item.state === "blocked") ? "blocked" :
         states.every(item => ["completed", "skipped"].includes(item.state)) ? "completed" : null;
       const key = { _id: run._id, ownerId, status: "active" };
       if (terminal) {
+        if (run.commissioned) {
+          const outcome = states.find(item => item.state === "blocked") || states.findLast(item => item.state === "completed");
+          if (outcome?.job) await jobs().updateOne({ _id: outcome.job._id, ownerId }, {
+            $set: { commissionedOutcome: terminal },
+          });
+        }
         await runs().updateOne(key, { $set: { status: terminal, finishedAt: new Date() } });
         continue;
       }
@@ -300,8 +386,9 @@ function createBlueprints({ definitions, runs, jobs, objectives, projects, workf
         const type = types[step.type || "task"];
         const profile = step.type === "correction" ? run.correctionProfile || run.workspace : "read-only";
         const dependencies = [...step.dependencies];
-        if (step.type === "retest") dependencies.push(...run.steps.find(item => item.id === dependencies[0]).dependencies);
-        const evidence = await Promise.all(dependencies.map(dep => executions.find(job => job._id === ids.get(dep)))
+        if (step.type === "retest") dependencies.push(run.steps.find(item => item.id === dependencies[0]).dependencies[0]);
+        const predecessors = dependencies.map(dep => states.find(item => item.step.id === dep)?.job);
+        const evidence = await Promise.all(predecessors
           .filter(Boolean).map(job => run.handoffProtocol === protocol ?
             "\n" + JSON.stringify({ id: job._id, handoff: job.workflowHandoff?.value }) :
             precedingResult(job, eventBatches(), { limit: 250 })));
@@ -309,7 +396,13 @@ function createBlueprints({ definitions, runs, jobs, objectives, projects, workf
         try {
           await jobs().insertOne({
             ...assignment, _id: id, ownerId, hostId, workspace: run.workspace,
-            profile, model: "gpt-6.2-sol", effort: "low",
+            profile, model: run.model || "gpt-6.2-sol", effort: run.effort || "low",
+            ...(run.commissioned ? {
+              commissionedAssignment: true, dispatchPriority: run.dispatchPriority,
+              executiveAssignmentType: type.role === "qa" ? "qa" : "correction",
+              delegatedBy: { ...run.delegatedBy, employeeRevision: step.revision, scope: autonomousScope },
+              autonomous: { generation: run.runGeneration, attempt: 0, sourceJobId: predecessors[0]._id },
+            } : {}),
             ...(profile === "scoped" ? { scopedRevision: run.scopedRevision } : {}),
             blueprintRunId: run._id, blueprintStepId: step.id, blueprintRevisions: step.revisions,
             ...(run.handoffProtocol === protocol ? { blueprintRunGeneration: run.runGeneration } : {}),
@@ -334,7 +427,7 @@ function createBlueprints({ definitions, runs, jobs, objectives, projects, workf
       await runs().updateOne(key, { $set: { lastCheckedAt: new Date() } });
     }
   }
-  return { router, reconcile, discardStoppedRuns };
+  return { router, reconcile, discardStoppedRuns, commission };
 }
 
 module.exports = { createBlueprints, definition };

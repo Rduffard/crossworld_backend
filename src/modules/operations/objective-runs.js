@@ -49,7 +49,7 @@ async function precedingResult(job, batches, options) {
   return "\n\nPreceding turn result (response excerpt): " + JSON.stringify(await resultExcerpt(job, batches, options));
 }
 
-async function lastResponseLine(job, batches) {
+async function lastResponseLine(job, batches, preceding = 0) {
   if (!job || job.status !== "completed") return null;
   const filter = { jobId: job._id, offset: { $lt: job.eventCount }, events: { $elemMatch: { view: "response" } } };
   const suffix = await batches.find(filter, { projection: { offset: 1, events: 1 } }).sort({ offset: -1 }).limit(5).toArray();
@@ -57,6 +57,8 @@ async function lastResponseLine(job, batches) {
     ? suffix.slice(0, 4).reverse().flatMap((batch) => batch.events.slice(0, job.eventCount - batch.offset))
     : job.events || [];
   const raw = events.filter((event) => event.view === "response").map((event) => event.text).join("").trimEnd();
+  const lines = raw.split("\n");
+  if (preceding) return lines.length > preceding + Number(suffix.length >= 5) ? lines.at(-1 - preceding) : null;
   const line = raw.lastIndexOf("\n");
   return line !== -1 || suffix.length < 5 ? raw.slice(line + 1) : null;
 }
@@ -67,7 +69,8 @@ async function responseMarker(job, batches, marker) {
 
 async function deliveryQaEvidence(job, objectiveId, batches) {
   if (job?.objectiveId !== objectiveId || job.executiveAssignmentType !== "qa" ||
-      !await responseMarker(job, batches, "QA_VERDICT: PASS")) return "";
+      !(job.commissionedAssignment ? job.blueprintVerdict === "pass" :
+        await responseMarker(job, batches, "QA_VERDICT: PASS"))) return "";
   const { response } = await resultExcerpt(job, batches, { limit: 8000 });
   return response.replace(/^QA_VERDICT: PASS\s*$/m, "").trim() ? response : "";
 }

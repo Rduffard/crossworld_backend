@@ -92,7 +92,8 @@ async function executiveEvents({ ownerId, host, coordinator, now, records, propo
       status: { $in: ["completed", "failed", "interrupted"] },
       workerRole: { $in: ["assignment", "qa", "correction", "air"] },
       executiveOutcomeObserved: null,
-    }, { projection: { status: 1, error: 1, workerRole: 1, finishedAt: 1 } })
+      $or: [{ commissionedAssignment: { $ne: true } }, { commissionedOutcome: { $exists: true } }],
+    }, { projection: { status: 1, error: 1, workerRole: 1, finishedAt: 1, commissionedOutcome: 1 } })
       .sort({ finishedAt: 1, _id: 1 }).limit(limit + 1).toArray(),
     jobs().find({
       ownerId, status: "running", "approval.state": "pending", "approval.expiresAt": { $gt: now },
@@ -116,7 +117,8 @@ async function executiveEvents({ ownerId, host, coordinator, now, records, propo
         .map(([step, result]) => [step, result.result, result.executionStatus, result.reason,
           result.reviewCandidate?.commit])]),
     ...assignments.flatMap(job => {
-      const kind = job.status === "completed" ? "assignment completed" : "failure";
+      const kind = job.commissionedOutcome === "blocked" ? "commissioned workflow blocked" :
+        job.status === "completed" ? "assignment completed" : "failure";
       return published.has(kind + " " + job._id) ? [] : [[kind, job._id, job.status, job.workerRole, job.error]];
     }),
     ...pending.map(job => ["approval", job._id, job.approval.id]),

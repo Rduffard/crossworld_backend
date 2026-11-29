@@ -78,6 +78,7 @@ function createObjectives({ records, projects, jobs, jobView, owner, eventBatche
       filter["autonomousDelivery.qaJobId"] = qaJobId;
       filter["autonomousDelivery.objectiveRevision"] = revision;
       filter["autonomousDelivery.verifiedAt"] = { $type: "date" };
+      filter["autonomousDelivery.criterionCoverage.id"] = criterionId;
       filter["autonomousMigration.ownerAcceptance"] = true;
     }
     const objective = await records().findOne(filter);

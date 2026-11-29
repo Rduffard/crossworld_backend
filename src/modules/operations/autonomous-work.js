@@ -1,6 +1,7 @@
 const { createHash } = require("node:crypto");
 const { objectiveRecord } = require("./objectives");
-const { responseMarker } = require("./objective-runs");
+const { responseMarker, lastResponseLine } = require("./objective-runs");
+const { evaluateCriteria } = require("./criterion-evidence");
 
 const operatingModes = ["run", "pause", "stop"];
 const operatingMode = settings => settings?.operatingMode ?? null;
@@ -94,15 +95,26 @@ async function reconcileAutonomous({ settings, ownerId, hostId, jobs, objectives
     status: { $in: ["completed", "failed", "interrupted"] },
   }).sort({ finishedAt: 1, _id: 1 }).limit(20).toArray();
   for (const job of terminal) {
-    if (job.status === "completed" && job.executiveAssignmentType === "qa" &&
-        await responseMarker(job, eventBatches(), "QA_VERDICT: PASS")) {
-      await objectives().updateOne({
-        _id: job.objectiveId, ownerId, status: "active", revision: job.delegatedBy.objectiveRevision,
-        "autonomousDelivery.objectiveRevision": { $ne: job.delegatedBy.objectiveRevision },
-      }, { $set: {
-        autonomousDelivery: { qaJobId: job._id, sourceJobId: job.autonomous.sourceJobId,
-          objectiveRevision: job.delegatedBy.objectiveRevision, verifiedAt: new Date() },
-      } });
+    if (job.status === "completed" && job.executiveAssignmentType === "qa") {
+      const filter = { _id: job.objectiveId, ownerId, status: "active", revision: job.delegatedBy.objectiveRevision };
+      const objective = await objectives().findOne(filter);
+      if (objective) {
+        const coverage = evaluateCriteria(objective.criteria, await lastResponseLine(job, eventBatches(), 1));
+        const pass = job.commissionedAssignment ? job.blueprintVerdict === "pass" :
+          await responseMarker(job, eventBatches(), "QA_VERDICT: PASS");
+        if (job.commissionedAssignment && !job.blueprintVerdict) continue;
+        const source = await jobs().findOne({ _id: job.autonomous.sourceJobId, ownerId, objectiveId: job.objectiveId,
+          status: "completed", employeeId: { $ne: job.employeeId }, "delegatedBy.objectiveRevision": objective.revision });
+        const verified = pass && source?.employeeId && job.employeeId && coverage.status === "verified";
+        const verification = { ...coverage, status: verified ? "verified" :
+          coverage.covered.length ? "partial" : "unverified", qaJobId: job._id,
+          objectiveRevision: objective.revision, checkedAt: new Date() };
+        await objectives().updateOne(filter, { $set: {
+          autonomousVerification: verification,
+          ...(verified ? { autonomousDelivery: { qaJobId: job._id, sourceJobId: source._id,
+            objectiveRevision: objective.revision, verifiedAt: new Date(), criterionCoverage: coverage.covered } } : {}),
+        }, ...(!verified && objective.autonomousDelivery?.objectiveRevision === objective.revision ? { $unset: { autonomousDelivery: "" } } : {}) });
+      }
     }
     if (job.autonomous.attempt === 0 && ["failed", "interrupted"].includes(job.status) && job.runAuthorizedAt) {
       const id = stableId([job._id, "retry"]);
@@ -110,6 +122,7 @@ async function reconcileAutonomous({ settings, ownerId, hostId, jobs, objectives
         "ownerId", "hostId", "objectiveId", "employeeId", "assignedRole", "assigneeName", "title", "projectId",
         "assignmentContext", "workspace", "profile", "model", "effort", "workerRole", "requiresExtendedPrompt",
         "executiveAssignmentType", "browserVerification", "delegatedBy", "dispatchPriority",
+        "commissionedAssignment", "blueprintRunId", "blueprintRunGeneration", "blueprintStepId", "blueprintTyped",
       ];
       const retry = Object.fromEntries(fields.filter(field => Object.hasOwn(job, field)).map(field => [field, job[field]]));
       await insertOnce(jobs(), {

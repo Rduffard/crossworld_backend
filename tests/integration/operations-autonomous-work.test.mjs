@@ -92,9 +92,11 @@ test("Run admits mission-free implementation and independent QA, with bounded re
   assert.equal(independentlyClaimed?._id, review.assignmentId);
   assert.equal(independentlyClaimed.profile, "read-only");
   await finish(review.assignmentId, "completed", { eventCount: 1,
-    events: [{ view: "response", text: "Fixture has a reproducible defect\nQA_VERDICT: FAIL" }] });
+    events: [{ view: "response", text: "Fixture has a reproducible defect\nQA_CRITERIA " + JSON.stringify([{ id: firstCriterion, verdict: "pass", evidence: "First check passed" }, { id: secondCriterion, verdict: "fail", evidence: "Second check failed" }]) + "\nQA_VERDICT: FAIL" }] });
   await router.reconcileOperations();
   assert.equal((await objectives.findOne({ _id: objectiveId })).autonomousDelivery, undefined);
+  assert.equal((await objectives.findOne({ _id: objectiveId })).autonomousVerification.status, "partial");
+  assert.deepEqual((await objectives.findOne({ _id: objectiveId })).autonomousVerification.outstanding, [secondCriterion]);
   const approvals = () => send("/approvals/autonomous-deliveries", "GET");
   assert.deepEqual(await approvals(), []);
   const reactivateFirstMate = () => jobs.updateOne({ _id: firstMate }, { $set: { status: "running", activeHost: hostId,
@@ -110,7 +112,7 @@ test("Run admits mission-free implementation and independent QA, with bounded re
   await finish(firstMate, "completed");
   assert.equal((await claim({ lane: "review" }))._id, retest.assignmentId);
   await finish(retest.assignmentId, "completed", { eventCount: 1,
-    events: [{ view: "response", text: "Fixture checked independently\nQA_VERDICT: PASS" }] });
+    events: [{ view: "response", text: "Fixture checked independently\nQA_CRITERIA " + JSON.stringify([firstCriterion, secondCriterion].map(id => ({ id, verdict: "pass", evidence: "Fixture checked independently" }))) + "\nQA_VERDICT: PASS" }] });
   await router.reconcileOperations();
   assert.equal((await objectives.findOne({ _id: objectiveId })).autonomousDelivery.qaJobId, retest.assignmentId);
   const [delivery] = await approvals();
@@ -148,6 +150,62 @@ test("Run admits mission-free implementation and independent QA, with bounded re
   await accept(firstCriterion, { ...replacementDecision, revision: 3 }, 204);
   assert.deepEqual(await approvals(), []);
   assert.equal((await objectives.findOne({ _id: objectiveId })).status, "completed");
+
+  await db.collection("operations_hosts").updateOne({ _id: hostId }, { $set: { blueprintBranches: true, extendedPrompts: true } });
+  await objectives.updateOne({ _id: objectiveId }, {
+    $set: { status: "active" }, $unset: { autonomousDelivery: "", autonomousVerification: "" },
+    $inc: { revision: 1 },
+  });
+  const ownerTurn = randomUUID();
+  await jobs.insertOne({ _id: ownerTurn, ownerId, hostId, status: "queued", workspace: "development", profile: "read-only",
+    studioTools: true, studioActor: actor, operatingGeneration: 0, sessionId: ownerTurn, workerRole: "direct", model: "fixture",
+    effort: "low", prompt: "Owner conversation", events: [], eventCount: 0, dispatchPriority: -10, createdAt: new Date() });
+  assert.equal((await claim({ lane: "review" }))._id, ownerTurn);
+  const commissioned = await send("/worker/jobs/" + ownerTurn + "/studio-mission", "POST", {
+    action: "assign", objectiveId, instruction: "Run the ordinary fixture", assignmentKey: "commissioned", ...assign,
+  });
+  const claimWorkflow = () => claim({ extendedPrompts: true });
+  const implementation = await claimWorkflow();
+  assert.equal(implementation._id, commissioned.assignmentId);
+  assert.equal(implementation.profile, "development");
+  assert.equal((await claim({ lane: "review" }))._id, ownerTurn);
+  await finish(ownerTurn, "completed");
+  const sync = (job, text, status = "completed") => send("/worker/jobs/" + job._id + "/sync", "POST", {
+    offset: 0, events: [{ view: "response", label: "Fixture", text }], result: { status, error: "" },
+  });
+  const handoff = fields => "WORKFLOW_HANDOFF " + JSON.stringify({
+    outcome: "completed", qaVerdict: null, evidence: ["fixture:work"], remainingCriteria: [],
+    nextAction: "advance", capabilities: [], defects: [], dependencies: [], intervention: "none", ...fields,
+  });
+  const criterionLine = failed => "QA_CRITERIA " + JSON.stringify([firstCriterion, secondCriterion].map(id =>
+    ({ id, verdict: id === failed ? "fail" : "pass", evidence: "Fixture evidence" })));
+  const successor = (step, status = "queued") => jobs.findOne({ blueprintRunId: implementation._id, status, executiveAssignmentType: step });
+  await sync(implementation, "", "failed");
+  const retried = await claimWorkflow();
+  assert.equal((await jobs.findOne({ _id: retried._id })).autonomous.retryOf, implementation._id);
+  await sync(retried, handoff());
+  const automaticReview = await successor("qa");
+  assert.equal(automaticReview.employeeId, reviewer._id);
+  assert.equal(automaticReview.autonomous.sourceJobId, retried._id);
+  assert.equal((await claimWorkflow())._id, automaticReview._id);
+  await sync(automaticReview, criterionLine(secondCriterion) + "\n" + handoff({
+    qaVerdict: "fail", nextAction: "correct", defects: ["Fixture defect"], remainingCriteria: [secondCriterion],
+  }));
+  assert.deepEqual((await objectives.findOne({ _id: objectiveId })).autonomousVerification.outstanding, [secondCriterion]);
+  const automaticCorrection = await successor("correction");
+  assert.equal(automaticCorrection.employeeId, engineer._id);
+  assert.equal((await claimWorkflow())._id, automaticCorrection._id);
+  await sync(automaticCorrection, handoff());
+  const automaticRetest = await successor("qa");
+  assert.equal(automaticRetest.employeeId, reviewer._id);
+  assert.equal(automaticRetest.autonomous.sourceJobId, automaticCorrection._id);
+  assert.equal((await claimWorkflow())._id, automaticRetest._id);
+  await sync(automaticRetest, criterionLine() + "\n" + handoff({ qaVerdict: "pass" }));
+  assert.equal((await approvals())[0].autonomousDelivery.qaJobId, automaticRetest._id);
+  assert.equal((await db.collection("operations_blueprint_runs").findOne({ _id: implementation._id })).status, "completed");
+  assert.equal(await jobs.countDocuments({ blueprintRunId: implementation._id }), 5);
+  assert.equal(await jobs.countDocuments({ blueprintRunId: implementation._id, commissionedOutcome: { $exists: true } }), 1);
+
   assert.equal((await mode("stop")).state, "Stopped");
   assert.equal(await claim({}), null);
   assert.equal(await jobs.countDocuments({ missionId: { $exists: true } }), 0);

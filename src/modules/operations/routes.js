@@ -73,7 +73,7 @@ function promptError(value, label) {
 const hostLimit = (host) => host?.extendedPrompts === true ? PROMPT_LIMIT : LEGACY_PROMPT_LIMIT;
 const upgradeMessage = "This worker supports up to 12,000 characters. Update and restart it to send longer prompts.";
 
-function jobView(job) {
+function jobView({ commissionedWorkflow: _commissionedWorkflow, ...job }) {
   if (job.leaseUntil <= new Date() && ["running", "cancelling"].includes(job.status)) {
     job = { ...job, status: "interrupted", error: "Worker lease expired." };
   }
@@ -155,7 +155,7 @@ function createRouter({
     owner, online, headquarters, missionBriefing: missions.briefing, hostLimit, workerEnabled, eventBatches, jobView, inMaintenance, isolatedReviewHost,
     reviseMission: missions.reviseFromTurn, inspectMission: missions.inspectFromTurn, registerMission: missions.registerFromTurn,
     missionRecords, recoverMission: missions.recoverFromTurn, changeMission: missions.changeFromTurn, listMissions: missions.listFromTurn,
-    executivePaused: executive.isPaused, executiveView: executive.view, dispatch,
+    executivePaused: executive.isPaused, executiveView: executive.view, dispatch, commission: blueprints.commission,
   });
   const governance = createGovernance({
     requests: () => db().collection("operations_github_requests"),
@@ -211,6 +211,9 @@ function createRouter({
       blueprintRuns().createIndex({ ownerId: 1, hostId: 1, status: 1, lastCheckedAt: 1, createdAt: 1 }),
       jobs().createIndex({ ownerId: 1, blueprintRunId: 1 }, {
         partialFilterExpression: { blueprintRunId: { $type: "string" } },
+      }),
+      jobs().createIndex({ ownerId: 1, hostId: 1, blueprintRunGeneration: 1, createdAt: 1, _id: 1 }, {
+        partialFilterExpression: { commissionedWorkflow: { $exists: true } },
       }),
       jobs().createIndex({ ownerId: 1, status: 1, finishedAt: 1 }, {
         partialFilterExpression: { blueprintApprovalRequired: true },
@@ -538,14 +541,23 @@ function createRouter({
       const continuationEnabled = settings?.parentContinuation === true;
       if (!background) {
         await reconcileHost(req.operationsHost, settings, req.body);
+        if (executiveEnabled && operatingMode(settings) && !usageHoldUntil(req.operationsHost.usage)) {
+          await reconcileAutonomous({ settings, ...scope, jobs, objectives, eventBatches });
+        }
       }
       const allocated = req.operationsHost.backgroundReviews === true;
       const other = allocated && await jobs().findOne({
         ...scope, activeHost: background ? scope.hostId : scope.hostId + ":review", instance,
         status: { $in: ["running", "cancelling"] }, leaseUntil: { $gt: new Date() },
-      }, { projection: { workspace: 1, profile: 1, workerRole: 1, blueprintTyped: 1 } });
-      const sameWorkspaceRestriction = other && (!background || (other.profile && other.profile !== "read-only"));
+      }, { projection: { workspace: 1, profile: 1, workerRole: 1, blueprintTyped: 1,
+        commissionedAssignment: 1, studioActor: 1, conversationActor: 1 } });
       const held = usageHoldUntil(req.operationsHost.usage);
+      const ownerConversation = { profile: "read-only", executiveReview: { $ne: true }, missionId: null, $or: firstMateIdentity };
+      const splitCommissioned = allocated && !isolated && req.operationsHost.blueprintBranches === true &&
+        !held && operatingMode(settings) === "run";
+      const peerFirstMate = other?.profile === "read-only" &&
+        (other.studioActor?.role === "first-mate" || other.conversationActor?.role === "first-mate");
+      const sameWorkspaceRestriction = other && (!background || (other.profile && other.profile !== "read-only"));
       if (background && (held || spansWorkspaces.includes(other?.profile))) return res.json(null);
       const missionJobs = background || held ? [] : await missions.eligible(scope.ownerId, req.operationsHost,
         req.body.missionPreflight === true);
@@ -571,18 +583,27 @@ function createRouter({
             ...(!background && allocated && !held ? [{ $or: [
               { delegatedBy: { $exists: false } },
               { "delegatedBy.scope": autonomousScope, workerRole: "correction" },
+              ...(splitCommissioned ? [{ commissionedAssignment: true, workerRole: "qa" }] : []),
             ] }] : []),
+            ...(!background && splitCommissioned && !other ? [{ $nor: [ownerConversation] }] : []),
             ...(firstMateBusy ? [{ $nor: firstMateIdentity }] : []),
             ...(held || settings?.executivePaused === true || !executiveEnabled ? [{ executiveReview: { $ne: true } }] : []),
             { $or: [{ missionId: { $exists: false } }, { _id: { $in: missionJobs } }] },
             { $or: [{ candidateRetryAt: { $exists: false } }, { candidateRetryAt: { $lte: new Date() } }] },
             ...(background ? [{ $or: [
               { delegatedBy: { $exists: true }, workerRole: "assignment" },
-              ...(!other?.profile || other.profile === "read-only" ? [{ blueprintTyped: true, workerRole: "qa" }] : []),
+              ...(!other?.profile || other.profile === "read-only" ? [{ blueprintTyped: true, workerRole: "qa",
+                ...(splitCommissioned ? { commissionedAssignment: { $ne: true } } : {}) }] : []),
+              ...(splitCommissioned && (!other || other.commissionedAssignment || other.profile === "read-only")
+                ? [ownerConversation] : []),
             ] }] : []),
             ...(!background && other?.blueprintTyped && other.workerRole === "qa" ? [{ profile: { $in: [null, "read-only"] } }] : []),
-            ...(sameWorkspaceRestriction ? [background ? { workspace: { $ne: other.workspace } } : {
-              $or: [{ workspace: { $ne: other.workspace }, profile: { $nin: spansWorkspaces } }, { profile: { $in: [null, "read-only"] } }],
+            ...(sameWorkspaceRestriction ? [background ? { $or: [
+              { workspace: { $ne: other.workspace } },
+              ...(splitCommissioned && other.commissionedAssignment ? [ownerConversation] : []),
+            ] } : {
+              $or: [{ workspace: { $ne: other.workspace }, profile: { $nin: spansWorkspaces } }, { profile: { $in: [null, "read-only"] } },
+                ...(splitCommissioned && peerFirstMate ? [{ commissionedAssignment: true, profile: { $in: workspaces } }] : [])],
             }] : []),
             { $or: [{ status: "queued" }, { status: "scheduled", scheduledAt: { $lte: new Date() } }] },
           ],
@@ -770,7 +791,7 @@ function createRouter({
     const query = { _id: req.params.id, ownerId: owner(), hostId: req.operationsHost._id, instance };
     const current = await jobs().findOne(query, {
       projection: { status: 1, eventCount: 1, instruction: 1, decision: 1, codexThreadId: 1, missionId: 1,
-        workerRole: 1, approval: 1, activeHost: 1, executiveReview: 1 },
+        workerRole: 1, approval: 1, activeHost: 1, executiveReview: 1, blueprintRunId: 1, commissionedAssignment: 1 },
     });
     if (!current) return reject(res, 404, "Job assignment not found.");
     if (terminal.includes(current.status)) return res.json(current);
@@ -825,7 +846,23 @@ function createRouter({
       leaseUntil: { $gt: new Date() },
     }, update, { projection: { status: 1, eventCount: 1 }, returnDocument: "after" });
     if (!saved) return reject(res, 409, "Job lease or status changed. Retry sync.");
-    if ((result && !current.executiveReview && (current.activeHost === query.hostId || current.missionId ||
+    let commissionedOutcome;
+    if (result && current.blueprintRunId && workerEnabled) {
+      try {
+        const settings = await dispatch().findOne({ _id: query.ownerId });
+        if (!settings?.paused && !maintenanceActive(settings) && !usageHoldUntil(req.operationsHost.usage)) {
+          const scope = { ownerId: query.ownerId, hostId: query.hostId };
+          await reconcileAutonomous({ settings, ...scope, jobs, objectives, eventBatches });
+          await blueprints.reconcile(scope, settings);
+          await reconcileAutonomous({ settings, ...scope, jobs, objectives, eventBatches });
+          commissionedOutcome = await jobs().findOne({ _id: current._id, ...scope, commissionedOutcome: { $exists: true } },
+            { projection: { _id: 1 } });
+        }
+      } catch (error) {
+        reportError(failureDiagnostic(error, "Blueprint continuation"));
+      }
+    }
+    if (commissionedOutcome || (result && !current.commissionedAssignment && !current.executiveReview && (current.activeHost === query.hostId || current.missionId ||
           ["assignment", "qa", "correction", "air"].includes(current.workerRole))) ||
         (approval?.state === "pending" && approval.id !== current.approval?.id)) {
       try {
@@ -1043,14 +1080,15 @@ function createRouter({
     const ownerId = owner();
     const pending = await objectives().find({
       ownerId, status: "active", "autonomousMigration.ownerAcceptance": true,
-      "autonomousDelivery.verifiedAt": { $type: "date" },
+      "autonomousDelivery.verifiedAt": { $type: "date" }, "autonomousDelivery.criterionCoverage": { $exists: true },
       $expr: { $eq: ["$autonomousDelivery.objectiveRevision", "$revision"] },
     }, { projection: { title: 1, criteria: 1, revision: 1, autonomousDelivery: 1 } })
       .sort({ "autonomousDelivery.verifiedAt": -1 }).limit(20).toArray();
     if (!pending.length) return res.json([]);
     const reviews = await jobs().find({
       ownerId, status: "completed", _id: { $in: pending.map(delivery => delivery.autonomousDelivery.qaJobId) },
-    }, { projection: { objectiveId: 1, eventCount: 1, events: 1, status: 1, workerRole: 1, executiveAssignmentType: 1 } }).toArray();
+    }, { projection: { objectiveId: 1, eventCount: 1, events: 1, status: 1, workerRole: 1, executiveAssignmentType: 1,
+      commissionedAssignment: 1, blueprintVerdict: 1 } }).toArray();
     const reviewsById = new Map(reviews.map(review => [review._id, review]));
     res.json(await Promise.all(pending.map(async delivery => {
       const review = reviewsById.get(delivery.autonomousDelivery.qaJobId);
@@ -1175,7 +1213,7 @@ function createRouter({
         { $unset: "instruction.text" },
       ] : []),
       { $unset: ["events", "instance", "activeHost", "approvalHistory", "assignmentContext", "assignmentDigest",
-        "steeringHistory", "steeringHistoryBytes"] },
+        "steeringHistory", "steeringHistoryBytes", "commissionedWorkflow"] },
     ]).toArray();
     const roots = await jobs().find({
       ownerId: owner(), _id: { $in: [...new Set(records.map((job) => job.sessionId || job._id))] },
@@ -1278,7 +1316,7 @@ function createRouter({
     }
     const job = await jobs().findOne({ _id: req.params.id, ownerId: owner() }, {
       projection: { events: { $slice: [Math.min(offset, 2_147_483_647), eventPageSize] },
-        instance: 0, activeHost: 0, assignmentDigest: 0, steeringHistoryBytes: 0,
+        instance: 0, activeHost: 0, assignmentDigest: 0, steeringHistoryBytes: 0, commissionedWorkflow: 0,
         ...(req.query.compact === "true" ? { prompt: 0, assignmentContext: 0, "instruction.text": 0 } : {}),
         ...(req.query.conversation === "true" && req.query.compact !== "true" ? {} : { steeringHistory: 0 }) },
     });
@@ -1561,6 +1599,8 @@ function createRouter({
         _id: id, ownerId: owner(), hostId, workspace, profile, model, effort, prompt, ...inherited, ...assignment, ...studioScope,
         ...(scopedRevision ? { scopedRevision } : {}),
         ...(conversationActor ? { conversationActor, title: conversationActor.name } : {}),
+        ...((studioScope.studioActor?.role === "first-mate" || conversationActor?.role === "first-mate") &&
+          profile === "read-only" ? { dispatchPriority: -10 } : {}),
         ...(recipientId ? { requestedRecipientId: recipientId } : {}),
         ...(mediaInputs.length ? { mediaInputs } : {}),
         ...(outputMedia ? { outputMedia: true } : {}),
