@@ -1599,7 +1599,7 @@ function createRouter({
         _id: id, ownerId: owner(), hostId, workspace, profile, model, effort, prompt, ...inherited, ...assignment, ...studioScope,
         ...(scopedRevision ? { scopedRevision } : {}),
         ...(conversationActor ? { conversationActor, title: conversationActor.name } : {}),
-        ...((studioScope.studioActor?.role === "first-mate" || conversationActor?.role === "first-mate") &&
+        ...((studioScope?.studioActor?.role === "first-mate" || conversationActor?.role === "first-mate") &&
           profile === "read-only" ? { dispatchPriority: -10 } : {}),
         ...(recipientId ? { requestedRecipientId: recipientId } : {}),
         ...(mediaInputs.length ? { mediaInputs } : {}),
