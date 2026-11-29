@@ -197,11 +197,6 @@ function createStudioActions({ proposals, jobs, projects, objectives, workforce,
     }
     let source;
     if (autonomous) {
-      if (selection.objective.autonomousDelivery?.objectiveRevision === selection.objective.revision && selection.objective.autonomousDelivery.criterionCoverage?.length === selection.objective.criteria.length) {
-        const { qaJobId, sourceJobId: deliverableId } = selection.objective.autonomousDelivery;
-        return res.json({ state: "verified", assignmentId: qaJobId, sourceJobId: deliverableId,
-          url: "/operations?workspace=command&job=" + qaJobId });
-      }
       const restricted = await workforce().findOne({ ownerId, kind: "project-assignment", employeeId,
         projectId: selection.project._id, objectiveId, status: { $ne: "assigned" },
       });
@@ -221,9 +216,8 @@ function createStudioActions({ proposals, jobs, projects, objectives, workforce,
       if (!source?.employeeId) {
         return fail(res, 403, "Choose a completed assignment on this objective in its workspace, performed by a different employee. Historical mission results can be supplied as evidence in the instruction.");
       }
-      if (source.commissionedAssignment) return res.json({
-        assignmentId: source._id, state: "workflow-managed", url: "/operations?workspace=command&job=" + source._id,
-      });
+      if (source.commissionedAssignment) return fail(res, 409,
+        "The existing workflow owns correction and retest for this source. Use a new assignment key to start a separate execution.");
       if (correction && !await responseMarker(source, eventBatches(), "QA_VERDICT: FAIL") &&
           !await responseMarker(source, eventBatches(), "QA_VERDICT: UNVERIFIED")) {
         return fail(res, 403, "Correction requires independent QA that ended in FAIL or UNVERIFIED.");
@@ -255,12 +249,8 @@ function createStudioActions({ proposals, jobs, projects, objectives, workforce,
     ].join("\n\n");
     const length = prompt.length + assignment.assignmentContext.length;
     if (length > hostLimit(host)) return fail(res, 400, "The assignment exceeds the relay prompt limit.");
-    const slot = [ownerId, autonomousScope, generation, objectiveId, selection.objective.revision, assignmentType];
-    const legacyCorrection = correction && await jobs().findOne({
-      _id: stableId([...slot, null]), ownerId, "autonomous.sourceJobId": sourceJobId,
-    });
-    const id = autonomous ? (retryJobId ? stableId([retryJobId, "retry"]) :
-      legacyCorrection?._id || stableId([...slot, review || correction ? sourceJobId : null])) :
+    const id = autonomous ? (retry ? stableId([retry._id, "retry"]) :
+      stableId([ownerId, autonomousScope, "request", generation, objectiveId, assignmentKey])) :
       operationsReviewId(fingerprint([ownerId, grantId, objectiveId, assignmentKey]));
     const digest = fingerprint([employeeId, instruction.trim(), assignmentType, sourceJobId]);
     const job = { _id: id, ownerId, ...assignment, prompt, hostId: host._id, workspace,
@@ -278,19 +268,16 @@ function createStudioActions({ proposals, jobs, projects, objectives, workforce,
     };
     let saved;
     try {
-      if (legacyCorrection && !retryJobId) saved = legacyCorrection;
-      else {
-        saved = autonomous && await jobs().findOne({ _id: id, ownerId });
-        if (!saved) {
-          if (retry?.commissionedAssignment) return fail(res, 409, "The commissioned workflow has exhausted its bounded retry.");
-          if (autonomous && implementation && !correction && host.blueprintBranches === true) {
-            if (!execution.workforceFullAccess && !host.profiles.includes("read-only")) return fail(res, 409, "Commissioned work requires a read-only QA profile.");
-            const blocked = await commission(job, host, selection);
-            if (blocked) return fail(res, 409, blocked);
-          }
-          await jobs().insertOne(job);
-          saved = job;
+      saved = autonomous && await jobs().findOne({ _id: id, ownerId });
+      if (!saved) {
+        if (retry?.commissionedAssignment) return fail(res, 409, "The commissioned workflow has exhausted its bounded retry.");
+        if (autonomous && implementation && !correction && host.blueprintBranches === true) {
+          if (!execution.workforceFullAccess && !host.profiles.includes("read-only")) return fail(res, 409, "Commissioned work requires a read-only QA profile.");
+          const blocked = await commission(job, host, selection);
+          if (blocked) return fail(res, 409, blocked);
         }
+        await jobs().insertOne(job);
+        saved = job;
       }
     } catch (error) {
       if (error.code !== 11000) throw error;
@@ -302,7 +289,6 @@ function createStudioActions({ proposals, jobs, projects, objectives, workforce,
       return fail(res, 409, "A commissioned retry already exists for a different employee.", receipt);
     }
     if (saved?.delegatedBy?.digest === digest) return res.json(receipt);
-    if (autonomous) return res.json({ ...receipt, reused: true });
     return fail(res, 409, "This assignment key already identifies different work.", receipt);
   }
 

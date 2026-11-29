@@ -67,7 +67,7 @@ const studioMissionTool = {
       revision: { type: "integer", minimum: 0 },
       objectiveId: { type: "string" },
       employeeId: { type: "string" },
-      assignmentKey: { type: "string" },
+      assignmentKey: { type: "string", description: "Stable key for one execution request on this objective. Reuse only for the identical request. Choose a new key for a separate execution." },
       assignmentType: { type: "string", enum: ["implementation", "research", "qa", "browser"] },
       instruction: { type: "string", maxLength: 2200 },
       sourceJobId: { type: "string" },

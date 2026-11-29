@@ -67,10 +67,16 @@ test("Run assignment admission ignores stale grant IDs and returns existing work
   assert.equal(queued.get(receipt.assignmentId).delegatedBy.scope, "autonomous-assignment");
   assert.equal(queued.get(receipt.assignmentId).delegatedBy.grantId, undefined);
   assert.deepEqual(await submit(), receipt);
-  queued.get(receipt.assignmentId).status = "running";
-  assert.deepEqual(await submit({ assignmentKey: "another-key", instruction: "Different work." }),
-    { ...receipt, state: "running", reused: true });
-  assert.equal(queued.size, 1);
+  queued.get(receipt.assignmentId).status = "completed";
+  objective.autonomousDelivery = { objectiveRevision: objective.revision, criterionCoverage: [], qaJobId: randomUUID() };
+  assert.deepEqual(await submit(), { ...receipt, state: "completed" });
+  await assert.rejects(submit({ instruction: "Different work." }), { status: 409 });
+  await assert.rejects(submit({ assignmentType: "research" }), { status: 409 });
+  const [next, replay] = await Promise.all([submit({ assignmentKey: "another-key" }), submit({ assignmentKey: "another-key" })]);
+  assert.notEqual(next.assignmentId, receipt.assignmentId);
+  assert.deepEqual(next, replay);
+  assert.equal(next.state, "queued");
+  assert.equal(queued.get(receipt.assignmentId).status, "completed");
 
   host.profiles = ["read-only"];
   await assert.rejects(submit(), { status: 403, message: /required assignment profile/ });
@@ -81,10 +87,10 @@ test("Run assignment admission ignores stale grant IDs and returns existing work
   host.boundedCorrections = false;
   await assert.rejects(submit(), { status: 403, message: /implementation assignment type/ });
   host.boundedCorrections = true;
-  assert.equal(queued.size, 1);
+  assert.equal(queued.size, 2);
 
   unrelatedDuplicate = true;
-  await assert.rejects(submit({ assignmentType: "research" }),
+  await assert.rejects(submit({ assignmentType: "research", assignmentKey: "unrelated-duplicate" }),
     { status: 500, message: "Operations request failed (HTTP 500)." });
   actor.executiveReview = false;
   assert.equal((await submit()).assignmentId, receipt.assignmentId);
@@ -118,7 +124,7 @@ test("Run assignment admission ignores stale grant IDs and returns existing work
   assert.notEqual(retry.assignmentId, receipt.assignmentId);
   assert.equal(queued.get(retry.assignmentId).autonomous.retryOf, retryJobId);
   assert.equal(queued.get(retry.assignmentId).autonomous.attempt, 2);
-  assert.deepEqual(await submit({ retryJobId }), retry);
+  assert.deepEqual(await submit({ retryJobId, assignmentKey: "retry-replay" }), retry);
   const savedRetry = queued.get(retry.assignmentId);
   savedRetry.employeeId = randomUUID();
   await assert.rejects(submit({ retryJobId }), { status: 409, message: /different employee/ });

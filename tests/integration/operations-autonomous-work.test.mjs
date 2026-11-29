@@ -57,7 +57,8 @@ for (const fullAccess of [false, true]) test("Run commissions independent workfl
   }
   const mode = value => send("/executive-service", "PATCH", { mode: value });
   const studio = (fields, status) => send("/worker/jobs/" + firstMate + "/studio-mission", "POST",
-    { action: "assign", objectiveId, instruction: "Exercise the fixture", assignmentKey: "fixture", ...fields }, status);
+    { action: "assign", objectiveId, instruction: "Exercise the fixture",
+      assignmentKey: fields.sourceJobId ? "source-" + fields.sourceJobId : "fixture", ...fields }, status);
   const claim = fields => send("/worker/claim", "POST", fields);
   const finish = (job, status, fields = {}) => jobs.updateOne({ _id: job }, { $set: {
     status, finishedAt: new Date(), ...fields,
