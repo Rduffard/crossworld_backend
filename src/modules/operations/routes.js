@@ -29,7 +29,6 @@ const { relayJobCapabilities, employeeExecution } = require("./relay-claims");
 const { createBlueprints } = require("./blueprints");
 const { validArtifactImport } = require("./media-artifacts");
 const { rateLimitObservation, usageHoldUntil, shouldSampleUsage, budgetStatus, dispatchStopped } = require("./usage");
-const { createRecurrence, validRepeat } = require("./recurrence");
 const { createMissions } = require("./missions");
 const { observations } = require("./mission-capabilities");
 const { createMedia, mediaObservation } = require("./media");
@@ -52,7 +51,6 @@ const leaseMs = 45_000;
 const syncEventLimit = 12;
 const steeringHistoryBudget = 8 * 1024 * 1024;
 const eventPageSize = 40;
-const maxScheduleDelayMs = 366 * 24 * 60 * 60 * 1000;
 const deviceHash = (token) => createHash("sha256").update(token).digest("hex");
 const uuid = (value) => typeof value === "string" && /^[a-f\d-]{36}$/.test(value);
 const text = (value, max) => typeof value === "string" && value.length <= max;
@@ -115,8 +113,6 @@ function createRouter({
   reportError = () => {},
   workerEnabled = true,
   executiveEnabled = false,
-  observeDeployments = false,
-  executiveReconcileInterval,
   isolatedReviewHostId = () => process.env.OPERATIONS_ISOLATED_REVIEW_HOST_ID,
   githubTestAdapter,
   mcpTestAdapter,
@@ -136,17 +132,14 @@ function createRouter({
   const knowledge = () => db().collection("operations_knowledge");
   const references = () => db().collection("operations_references");
   const finance = () => db().collection("operations_finance");
-  const series = () => db().collection("operations_recurrence");
   const media = createMedia({ records: () => db().collection("operations_media"), hosts, jobs, owner, online, workerEnabled, inMaintenance });
-  const recurrence = createRecurrence({ records: series, jobs });
   const missionRecords = () => db().collection("operations_missions");
   const initiativeRecords = () => db().collection("operations_mission_initiatives");
   const proposals = () => db().collection("operations_action_proposals");
   const missions = createMissions({ records: missionRecords, initiatives: initiativeRecords, jobs, workforce, hosts, eventBatches,
     dispatch, owner, online, workerEnabled, inMaintenance, startSession: () => db().client.startSession() });
   const executive = createExecutiveService({ dispatch, jobs, hosts, workforce, records: missionRecords, proposals, objectives,
-    eligibleMissionJobs: missions.dispatchable, isolatedReviewHostId, eventBatches, online, enabled: workerEnabled && executiveEnabled,
-    reconcileInterval: executiveReconcileInterval });
+    eligibleMissionJobs: missions.dispatchable, isolatedReviewHostId, eventBatches, online, enabled: workerEnabled && executiveEnabled });
   const attentionReceipts = () => db().collection("operations_attention_receipts");
   const headquarters = createHeadquarters({ hosts, jobs, objectives, projects, finance, dispatch, receipts: attentionReceipts, online });
   const blueprintDefinitions = () => db().collection("operations_blueprints");
@@ -214,7 +207,6 @@ function createRouter({
   function ensureIndexes() {
     indexes ||= Promise.all([
       ensureExecutionIndexes(),
-      series().createIndex({ ownerId: 1, hostId: 1, state: 1, nextAt: 1 }),
       missionRecords().createIndex({ ownerId: 1, hostId: 1, status: 1, endsAt: 1 }),
       initiativeRecords().createIndex({ ownerId: 1, hostId: 1, "missions.after": 1 }),
       references().createIndex({ ownerId: 1, createdAt: -1, _id: -1 }),
@@ -240,7 +232,7 @@ function createRouter({
       jobs().createIndex({ ownerId: 1, status: 1, finishedAt: 1 }, {
         partialFilterExpression: { blueprintApprovalRequired: true },
       }),
-      jobs().createIndex({ ownerId: 1, hostId: 1, status: 1, scheduledAt: 1, createdAt: 1 }),
+      jobs().createIndex({ ownerId: 1, hostId: 1, status: 1, createdAt: 1 }),
       jobs().createIndex({ ownerId: 1, objectiveId: 1, reviewOf: 1 }, {
         unique: true, partialFilterExpression: { workerRole: "correction", reviewOf: { $type: "string" } },
       }),
@@ -331,10 +323,7 @@ function createRouter({
       await missions.reconcile(host, undefined, { expireOnly: true });
       return;
     }
-    const tasks = [
-      ["recurrence", () => recurrence.reconcile(host)],
-      ["mission", () => missions.reconcile(host)],
-    ];
+    const tasks = [["mission", () => missions.reconcile(host)]];
     if (!usageHoldUntil(host.usage)) {
       tasks.push(["blueprint", () => blueprints.reconcile(scope, settings)]);
       if (settings?.parentContinuation === true && host.extendedPrompts === true && claimOptions?.extendedPrompts === true) {
@@ -394,10 +383,6 @@ function createRouter({
       if (executiveEnabled && hostId) {
         const host = relays.find(relay => relay._id === hostId);
         await executive.observeInfrastructure(ownerId, host, settings.executiveInfrastructure);
-        if (host && online(host)) await executive.reconcile(host, { safetyNet: true });
-      }
-      if (observeDeployments) {
-        void engineering.refreshWhenDue()?.catch(error => reportError(failureDiagnostic(error, "Operations deployment observation")));
       }
     } catch (error) {
       failed = true;
@@ -634,7 +619,8 @@ function createRouter({
         job = await jobs().findOneAndUpdate({
           ...scope, ...relayFilters,
           directCodex: { $ne: true },
-          ...(held ? { reviewOf: { $exists: false }, seriesId: { $exists: false }, blueprintRunId: { $exists: false } } : {}),
+          seriesId: null, scheduledAt: null, status: "queued",
+          ...(held ? { reviewOf: { $exists: false }, blueprintRunId: { $exists: false } } : {}),
           ...(held || !continuationEnabled ? { resumedFrom: { $exists: false } } : {}),
           ...(isolated ? { isolatedReview: true } : { isolatedReview: { $ne: true } }),
           ...(!background && held ? { delegatedBy: { $exists: false } } : {}),
@@ -674,7 +660,6 @@ function createRouter({
               $or: [{ workspace: { $ne: other.workspace }, profile: { $nin: spansWorkspaces } }, { profile: { $in: [null, "read-only"] } },
                 ...(splitCommissioned && peerFirstMate ? [{ commissionedAssignment: true, profile: { $in: workspaces } }] : [])],
             }] : []),
-            { $or: [{ status: "queued" }, { status: "scheduled", scheduledAt: { $lte: new Date() } }] },
           ],
         }, { $set: {
           status: "running", instance, activeHost,
@@ -714,16 +699,6 @@ function createRouter({
       }, $unset: { candidateRetryAt: "", candidateAdmissionError: "" } });
       if (!authorized.matchedCount) return res.json(null);
       if (receipt) job.permissionDiagnostics = receipt;
-    }
-    if (job.seriesId && !job.runAuthorizedAt && job.status === "running") {
-      const key = { _id: job._id, ...scope, instance, status: "running", runAuthorizedAt: { $exists: false } };
-      if (!await recurrence.authorizes(job)) {
-        await jobs().updateOne(key, {
-          $set: { status: "cancelled", finishedAt: new Date() }, $unset: { activeHost: "" },
-        });
-        return res.json(null);
-      }
-      if (!(await jobs().updateOne(key, { $set: { runAuthorizedAt: new Date() } })).matchedCount) return res.json(null);
     }
     if (job.objectiveId && job.employeeId && !job.runAuthorizedAt && job.status === "running") {
       const autonomous = job.delegatedBy?.scope === autonomousScope;
@@ -979,8 +954,8 @@ function createRouter({
 
   router.use(authenticate, (req, res, next) => {
     if (!ownerAllowed(owner(), req.user)) return reject(res, 403, "Operations access denied.");
-    if (["POST", "PATCH"].includes(req.method) &&
-        /^\/(?:missions(?:\/|$)|workforce(?:\/|$)|jobs\/[^/]+\/(?:approval|objective-proposal)\/?$)/i.test(req.path)) {
+    if (["POST", "PATCH", "PUT", "DELETE"].includes(req.method) &&
+        /^\/(?:objectives(?:\/|$)|missions(?:\/|$)|workforce(?:\/|$)|jobs\/[^/]+\/(?:approval|objective-proposal)\/?$)/i.test(req.path)) {
       const ownerId = owner();
       res.once("finish", () => {
         if (res.statusCode >= 200 && res.statusCode < 300) {
@@ -993,7 +968,7 @@ function createRouter({
   const briefJson = express.json({ limit: "768kb" });
   const ownerJson = express.json({ limit: "64kb" });
   router.use((req, res, next) => {
-    const isBrief = req.method === "POST" && /^\/(?:schedule|recurrence|jobs(?:\/[^/]+\/steer)?)\/?$/i.test(req.path);
+    const isBrief = req.method === "POST" && /^\/jobs(?:\/[^/]+\/steer)?\/?$/i.test(req.path);
     (isBrief ? briefJson : ownerJson)(req, res, next);
   });
   router.use("/supervisor", lifecycle.browser);
@@ -1183,7 +1158,8 @@ function createRouter({
       const connected = online(host, now);
       const activeSlots = Number(occupied.has(host._id)) + Number(occupied.has(host._id + ":review"));
       const relaySlots = connected ? 1 + Number(host.backgroundReviews === true && host._id !== isolatedReviewHostId()) : 0;
-      return { ...host, usage: rateLimitObservation(host.usage, +now), subscriptionBudget: budgetStatus(host.usage, +now), online: connected, promptLimit: hostLimit(host),
+      return { ...host, resources: connected ? resourceObservation(host.resources, +now) : null,
+        usage: rateLimitObservation(host.usage, +now), subscriptionBudget: budgetStatus(host.usage, +now), online: connected, promptLimit: hostLimit(host),
         activeSlots, relaySlots };
     }));
   });
@@ -1211,9 +1187,6 @@ function createRouter({
   router.delete("/hosts/:id", async (req, res) => {
     const filter = { hostId: req.params.id, ownerId: owner() };
     await hosts().updateOne({ _id: filter.hostId, ownerId: filter.ownerId }, { $set: { revokedAt: new Date() } });
-    await series().updateMany({ ...filter, state: "active" }, {
-      $set: { state: "stopped", stopReason: "Device revoked.", stoppedAt: new Date() },
-    });
     await jobs().updateMany({ ...filter, status: { $in: ["waiting", "scheduled", "queued", "running", "cancelling"] } }, {
       $set: { status: "interrupted", finishedAt: new Date(), error: "Device revoked." },
       $unset: { activeHost: "" },
@@ -1297,39 +1270,6 @@ function createRouter({
       return { ...jobView(job), title: root?.title, archivedAt: root?.archivedAt };
     }));
   });
-  router.get("/recurrence", async (_req, res) => res.json(await recurrence.list(owner())));
-  router.delete("/recurrence/:id", async (req, res) => {
-    if (!uuid(req.params.id) || !(await recurrence.cancel(owner(), req.params.id))) {
-      return reject(res, 404, "Repeating schedule not found.");
-    }
-    return res.sendStatus(204);
-  });
-  router.get("/schedule", async (_req, res) => {
-    const records = await jobs().find({ ownerId: owner(), status: "scheduled", seriesId: { $exists: false } }, {
-      projection: { hostId: 1, scheduledAt: 1, status: 1, workspace: 1 },
-    }).sort({ scheduledAt: 1, _id: 1 }).limit(50).toArray();
-    res.json(records);
-  });
-  router.patch("/schedule/:id", async (req, res) => {
-    const scheduledAt = req.body?.scheduledAt;
-    if (!uuid(req.params.id) || !future(scheduledAt, maxScheduleDelayMs) || scheduledAt <= Date.now()) {
-      return reject(res, 400, "Select a future execution time within 366 days.");
-    }
-    const updated = await jobs().updateOne({
-      _id: req.params.id, ownerId: owner(), status: "scheduled", seriesId: { $exists: false },
-    }, {
-      $set: { scheduledAt: new Date(scheduledAt) },
-    });
-    if (!updated.matchedCount) return reject(res, 409, "The schedule is no longer awaiting dispatch.");
-    res.sendStatus(204);
-  });
-  router.delete("/schedule/:id", async (req, res) => {
-    const updated = await jobs().updateOne({ _id: req.params.id, ownerId: owner(), status: "scheduled" }, {
-      $set: { status: "cancelled", finishedAt: new Date() },
-    });
-    if (!updated.matchedCount) return reject(res, 409, "The schedule is no longer awaiting dispatch.");
-    res.sendStatus(204);
-  });
   router.patch("/sessions/:id", async (req, res) => {
     const { title, archived } = req.body || {};
     if (!uuid(req.params.id) || (title === undefined && archived === undefined) ||
@@ -1365,7 +1305,7 @@ function createRouter({
     if (job.isolatedReview && (host._id !== isolatedReviewHostId() || !reviewOnlyHost(host))) {
       return "Waiting for the isolated read-only review relay";
     }
-    if ((job.delegatedBy || job.reviewOf || job.seriesId || job.blueprintRunId) && usageHoldUntil(host.usage)) {
+    if ((job.delegatedBy || job.reviewOf || job.blueprintRunId) && usageHoldUntil(host.usage)) {
       return "Waiting for subscription capacity";
     }
     if (host.backgroundReviews === true) {
@@ -1498,16 +1438,14 @@ function createRouter({
     }
     res.sendStatus(204);
   });
-  router.post(["/jobs", "/schedule", "/recurrence"], async (req, res) => {
+  router.post("/jobs", async (req, res) => {
     if (!workerEnabled) return reject(res, 423, "Worker execution is paused.");
     if (await inMaintenance()) return reject(res, 423, "New executions are paused for production maintenance.");
     const { id, hostId, workspace: requestedWorkspace, model, effort, prompt, parentId, queue = false, profile: requestedProfile = "read-only", scheduledAt, repeat, objectiveId, employeeId,
       attachmentIds = [], includeProjectReferences = false, outputMedia = false, studioTools = false, directCodex = false,
       directoryId, recipientId, artifactImport } = req.body || {};
-    const repeating = /^\/recurrence\/?$/i.test(req.path);
-    const scheduling = repeating || /^\/schedule\/?$/i.test(req.path);
     const assigning = objectiveId !== undefined || employeeId !== undefined;
-    const ordinary = !assigning && !scheduling && !parentId && !outputMedia;
+    const ordinary = !assigning && !parentId && !outputMedia;
     const parent = uuid(parentId) && uuid(hostId) ? await jobs().findOne({
       _id: parentId, ownerId: owner(), hostId,
       status: { $in: queue ? ["queued", "running", "completed"] : terminal },
@@ -1519,49 +1457,37 @@ function createRouter({
       ? parent?.workspace || recipient?.workspace || (workspaces.includes(requestedProfile) ? requestedProfile : "development") : requestedWorkspace;
     const host = uuid(hostId) && await hosts().findOne({ _id: hostId, ownerId: owner(), revokedAt: null });
     const execution = parent?.workforceFullAccess ? { profile: parent.profile, workforceFullAccess: true }
-      : employeeExecution(!parentId && !outputMedia && (assigning || studioTools || recipientId || scheduling) ? host : null, requestedProfile);
+      : employeeExecution(!parentId && !outputMedia && (assigning || studioTools || recipientId) ? host : null, requestedProfile);
     const { profile } = execution;
     if (typeof directCodex !== "boolean" ||
         (directoryId !== undefined && (!directCodex || !directoryKey(directoryId))) ||
-        (directCodex && (assigning || scheduling || studioTools || recipientId !== undefined || outputMedia ||
+        (directCodex && (queue || assigning || studioTools || recipientId !== undefined || outputMedia ||
           attachmentIds?.length || (parent && (parent.workerRole !== "direct" || parent.studioTools || parent.objectiveId ||
             parent.conversationActor || parent.delegatedBy || parent.scheduledAt || parent.outputMedia)))) ||
         (!directCodex && parent?.directCodex) ||
         !uuid(id) || !uuid(hostId) || !workspaces.includes(workspace) || (directCodex ? !modelKey(model) : model !== "gpt-6.2-sol") ||
         (parentId != null && !uuid(parentId)) || (queue !== false && (queue !== true || !parentId)) ||
         (profile !== "read-only" && !spansWorkspaces.includes(profile) && profile !== workspace) ||
-        (profile === "scoped" && scheduling) ||
-        (recipientId !== undefined && (!uuid(recipientId) || parentId || assigning || scheduling || studioTools ||
+        (recipientId !== undefined && (!uuid(recipientId) || parentId || assigning || studioTools ||
           (profile !== "read-only" && !execution.workforceFullAccess))) ||
-        (assigning && (scheduling || parentId || !uuid(objectiveId) || !uuid(employeeId))) ||
-        (typeof studioTools !== "boolean" || (studioTools && (scheduling || assigning))) ||
+        (assigning && (parentId || !uuid(objectiveId) || !uuid(employeeId))) ||
+        (typeof studioTools !== "boolean" || (studioTools && assigning)) ||
         (typeof includeProjectReferences !== "boolean" || (includeProjectReferences && !assigning)) ||
-        (typeof outputMedia !== "boolean" || (outputMedia && (scheduling || parentId || workspace !== "workshop" || profile !== "workshop"))) ||
+        (typeof outputMedia !== "boolean" || (outputMedia && (parentId || workspace !== "workshop" || profile !== "workshop"))) ||
         (artifactImport !== undefined && (!outputMedia || studioTools || !validArtifactImport(artifactImport))) ||
-        (!Array.isArray(attachmentIds) || attachmentIds.length > 4 || (scheduling && attachmentIds.length)) ||
-        (repeating ? !validRepeat(repeat) : repeat !== undefined) ||
-        (scheduling ? parentId || !future(scheduledAt, maxScheduleDelayMs) : scheduledAt !== undefined)) {
+        (!Array.isArray(attachmentIds) || attachmentIds.length > 4) || repeat !== undefined || scheduledAt !== undefined) {
       return reject(res, 400, "Invalid job request.");
     }
     const invalid = promptError(prompt, "Prompt");
     if (invalid) return reject(res, 400, invalid);
     const manifest = artifactImport?.map(({ source, name, size, sha256 }) => ({ source, name, size, sha256 }));
-    const seriesRequest = repeat && {
-      id, ownerId: owner(), hostId, workspace, model, effort, ...execution, prompt, scheduledAt,
-      repeat: { days: repeat.days, count: repeat.count }, requiresExtendedPrompt: prompt.length > LEGACY_PROMPT_LIMIT,
-    };
-    if (seriesRequest) {
-      const replay = await recurrence.existing(seriesRequest);
-      if (replay === "replay") return res.json({ _id: id, recurring: true });
-      if (replay) return reject(res, 409, "Repeating schedule identifier already in use.");
-    }
     const assignmentDigest = assigning ? createHash("sha256")
       .update(JSON.stringify([objectiveId, employeeId, hostId, workspace, profile, model, effort, prompt,
         ...(includeProjectReferences ? [true] : [])])).digest("hex") : undefined;
     const existingJob = () => jobs().findOne({ _id: id, ownerId: owner() }, {
       projection: { assignmentDigest: 1, mediaInputs: 1, submittedAttachmentIds: 1, outputMedia: 1, studioTools: 1, directCodex: 1, directoryId: 1, requestedRecipientId: 1, artifactImport: 1 },
     });
-    const replayJob = (record) => seriesRequest || record.assignmentDigest !== assignmentDigest || (record.outputMedia === true) !== outputMedia ||
+    const replayJob = (record) => record.assignmentDigest !== assignmentDigest || (record.outputMedia === true) !== outputMedia ||
         (record.studioTools === true) !== studioTools || (record.directCodex === true) !== directCodex || record.requestedRecipientId !== recipientId ||
         record.directoryId !== directoryId ||
         JSON.stringify(record.artifactImport) !== JSON.stringify(manifest) ||
@@ -1569,19 +1495,14 @@ function createRouter({
       ? reject(res, 409, "Identifier already belongs to a different turn.") : res.json({ _id: id });
     const existing = await existingJob();
     if (existing) return replayJob(existing);
-    if (scheduledAt !== undefined && scheduledAt <= Date.now()) {
-      return reject(res, 400, "Select a future execution time.");
-    }
     if (hostId === isolatedReviewHostId()) return reject(res, 409, "This device is reserved for isolated delegated reviews.");
     if (host?.missionOnly) return reject(res, 409, "This device is reserved for capability-authorized missions.");
     const supportedModel = directCodex && host?.directModels?.length
       ? host.directModels.some(option => option.id === model && option.efforts.includes(effort))
       : model === "gpt-6.2-sol" && host?.efforts?.includes(effort);
-    if (!host || (!queue && scheduledAt === undefined && !online(host)) || !supportedModel ||
+    if (!host || (!queue && !online(host)) || !supportedModel ||
         !(host.profiles || ["read-only"]).includes(profile)) {
-      return reject(res, 409, scheduledAt === undefined
-        ? "Select an online host and a supported reasoning effort."
-        : "Select a registered host with that execution profile and reasoning effort.");
+      return reject(res, 409, "Select an online host with the requested execution settings.");
     }
     const scopedRevision = profile === "scoped" ? host.scopedRevision : null;
     if (directoryId !== undefined && !host.directDirectories?.some(directory =>
@@ -1645,11 +1566,6 @@ function createRouter({
     if (deliveredLength > hostLimit(host)) {
       return reject(res, 409, assigning ? "The prompt and assignment context exceed this worker's prompt limit." : upgradeMessage);
     }
-    if (seriesRequest) {
-      const registered = await recurrence.register(seriesRequest);
-      if (registered === "conflict") return reject(res, 409, "Repeating schedule identifier already in use.");
-      return res.status(registered === "created" ? 201 : 200).json({ _id: id, recurring: true });
-    }
     if (parentId && (!parent || parent.workspace !== workspace || (!queue && !directCodex && !parent.codexThreadId) || (parent.profile || "read-only") !== profile)) {
       return reject(res, 409, "Session cannot be continued with that execution profile.");
     }
@@ -1704,8 +1620,7 @@ function createRouter({
         workerRole: conversationActor ? "employee-conversation" : parent?.workerRole || "direct", sessionId: parent?.sessionId || id, parentId: parentId || null,
         ...(parentId ? { successorOf: parentId } : {}),
         codexThreadId: queue ? null : parent?.codexThreadId || null,
-        status: scheduledAt !== undefined ? "scheduled" : queue ? "waiting" : "queued",
-        ...(scheduledAt !== undefined ? { scheduledAt: new Date(scheduledAt) } : {}),
+        status: queue ? "waiting" : "queued",
         createdAt: new Date(), events: [], eventCount: 0,
       });
     } catch (error) {
@@ -1737,9 +1652,5 @@ function createRouter({
   return router;
 }
 
-const executiveSweepMinutes = Number(process.env.OPERATIONS_EXECUTIVE_RECONCILE_MINUTES ?? 5);
-module.exports = createRouter({ executiveEnabled: true, observeDeployments: true,
-  executiveReconcileInterval: Number.isFinite(executiveSweepMinutes) && executiveSweepMinutes >= 0
-    ? executiveSweepMinutes * 60_000 : undefined,
-});
+module.exports = createRouter({ executiveEnabled: true });
 module.exports.createRouter = createRouter;

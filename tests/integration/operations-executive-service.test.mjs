@@ -81,7 +81,7 @@ test("First Mate coalesces wakes, restores its checkpoint and keeps owner decisi
   await collections.jobs().deleteOne({ _id: "unsupported" });
   await collections.jobs().updateOne({ _id: second._id }, { $set: { status: "failed", finishedAt: new Date(now) } });
   now += 899_999;
-  await controller.reconcile(relay, { safetyNet: true });
+  await controller.reconcile(relay);
   assert.equal((await runs()).length, 2, "A failed review and unchanged owner gate do not start another execution");
   now++;
   await collections.records().updateOne({ _id: "gate" }, { $inc: { revision: 1 }, $set: { updatedAt: new Date(now) } });
@@ -111,16 +111,17 @@ test("First Mate coalesces wakes, restores its checkpoint and keeps owner decisi
   now += 6 * 60_000;
   await collections.records().insertOne({ _id: "missed", ownerId: relay.ownerId, hostId: relay._id, status: "blocked", reason: "Infrastructure failed." });
   await controller.reconcile(relay);
-  assert.equal((await runs()).length, 3, "An unreported change waits for deterministic reconciliation");
-  await Promise.all([controller.reconcile(relay, { safetyNet: true }), create().reconcile(relay, { safetyNet: true })]);
-  assert.equal((await runs()).length, 4, "Safety-net recovery yields one reservation across controllers");
+  assert.equal((await runs()).length, 3, "An unreported change waits for an event");
+  await controller.signal(relay.ownerId);
+  await Promise.all([controller.reconcile(relay), create().reconcile(relay)]);
+  assert.equal((await runs()).length, 4, "A reported blocker yields one reservation across controllers");
   const fourth = (await runs())[3];
-  assert.equal(fourth.executiveTrigger, "reconciliation");
+  assert.equal(fourth.executiveTrigger, "event");
   await collections.jobs().updateOne({ _id: fourth._id }, { $set: { status: "completed", finishedAt: new Date(now) } });
   now += 6 * 60_000;
   await collections.records().updateOne({ _id: "missed" }, { $set: { reason: "The dependency failed." } });
   await controller.signal(relay.ownerId);
-  await controller.reconcile(relay, { safetyNet: true });
+  await controller.reconcile(relay);
   assert.equal((await runs()).length, 5, "A new blocker remains actionable even after several recent activations");
   const fifth = (await runs())[4];
   await collections.jobs().updateOne({ _id: fifth._id }, { $set: { status: "completed", finishedAt: new Date(now) } });
@@ -285,7 +286,7 @@ test("First Mate coalesces wakes, restores its checkpoint and keeps owner decisi
   await collections.jobs().deleteOne({ _id: "mission-review" });
   await collections.jobs().insertOne({ _id: "due-schedule", ownerId: relay.ownerId, hostId: relay._id,
     status: "scheduled", scheduledAt: new Date(now), profile: "read-only", effort: "low" });
-  assert.equal((await status()).compatibleQueued, 1, "A due scheduled job counts toward dispatch");
+  assert.equal((await status()).compatibleQueued, 0, "Retired schedules cannot dispatch");
   await collections.jobs().deleteOne({ _id: "due-schedule" });
   await collections.records().deleteOne({ _id: "independent-ready" });
   await collections.hosts().updateOne({ _id: relay._id }, { $set: { instance: "current", extendedPrompts: true, artifactImport: true,
@@ -384,12 +385,6 @@ test("First Mate claims remain exclusive across relays and a stale lease can be 
   await jobs.updateOne({ _id: relays[winner].id }, { $set: { leaseUntil: new Date(0) } });
   const hosts = db.collection("operations_hosts");
   await hosts.updateMany({ ownerId }, { $set: { lastSeen: new Date(0) } });
-  const occurrenceId = randomUUID();
-  await db.collection("operations_recurrence").insertOne({
-    _id: randomUUID(), ownerId, hostId: relays[winner].hostId, state: "active", occurrenceId,
-    nextAt: new Date(), profile: "read-only", effort: "low", requiresExtendedPrompt: false,
-    workspace: "development", prompt: "Read a fixture.", total: 2, remaining: 2,
-  });
   await router.reconcileOperations();
   const settings = (await db.collection("operations_dispatch").findOne({ _id: ownerId })).orchestration;
   assert.equal(settings.status, "healthy");
@@ -397,12 +392,9 @@ test("First Mate claims remain exclusive across relays and a stale lease can be 
   assert.equal(settings.onlineRelays, 0);
   assert.ok(settings.nextSweepAt > settings.finishedAt);
   assert.equal((await jobs.findOne({ _id: relays[winner].id })).status, "interrupted");
-  assert.equal(await jobs.findOne({ _id: occurrenceId }), null);
   await hosts.updateMany({ ownerId }, { $set: { lastSeen: new Date() } });
   const restarted = create();
   await Promise.all([router.reconcileOperations(), restarted.reconcileOperations()]);
-  assert.equal(await jobs.countDocuments({ _id: occurrenceId, status: "scheduled" }), 1,
-    "The hosted sweep restores the same scheduled occurrence before a relay requests work");
   assert.equal((await other.send("claim"))._id, other.id);
 
   const missionId = randomUUID();
@@ -476,7 +468,7 @@ test("a scheduled executive turn can commission a correction and independent ret
   // Recreate both controllers to demonstrate that authority comes from the persisted grant.
   const controller = createMissions(options);
   const service = createExecutiveService({ ...options, enabled: true, eligibleMissionJobs: controller.dispatchable });
-  await service.reconcile(host, { safetyNet: true });
+  await service.reconcile(host);
   const executive = await collections.jobs().findOne({ executiveReview: true });
   assert.match(executive.prompt, new RegExp(grantId));
   assert.equal(executive.profile, "read-only");
@@ -539,43 +531,44 @@ test("objective discovery replays receipts across restart using numeric revision
   await collections.objectives().insertMany([{ ...objective, _id: "numeric", revision: 1 },
     { ...objective, _id: "legacy" }, { ...objective, _id: "stable", revision: 1 }]);
   const restart = () => createExecutiveService({ ...collections, enabled: true, online: () => true, clock: () => now });
-  await restart().reconcile(host, { safetyNet: true });
+  await restart().reconcile(host);
   const first = await collections.jobs().findOne({ executiveReview: true });
   assert.match(first.prompt, /objective needs planning numeric/);
   assert.match(first.prompt, /objective needs planning legacy/);
   await collections.objectives().updateOne({ _id: "numeric" }, { $inc: { revision: 1 } });
-  await restart().reconcile(host, { safetyNet: true });
+  await restart().signal(host.ownerId);
+  await restart().reconcile(host);
   assert.equal((await collections.objectives().findOne({ _id: "numeric" })).executivePlanningObservedRevision, undefined);
   assert.deepEqual((await collections.objectives().findOne({ _id: "legacy" })).executivePlanningObservedRevision, updatedAt);
   assert.equal((await collections.objectives().findOne({ _id: "stable" })).executivePlanningObservedRevision, 1);
   await collections.jobs().updateOne({ _id: first._id }, { $set: { status: "completed", finishedAt: new Date(now) } });
   now += 6 * 60_000;
-  await restart().reconcile(host, { safetyNet: true });
+  await restart().reconcile(host);
   const second = await collections.jobs().findOne({ executiveReview: true, _id: { $ne: first._id } });
   assert.match(second.prompt, /objective needs planning numeric/);
   assert.doesNotMatch(second.prompt, /objective needs planning (legacy|stable)/);
-  await restart().reconcile(host, { safetyNet: true });
+  await restart().reconcile(host);
   assert.equal((await collections.objectives().findOne({ _id: "numeric" })).executivePlanningObservedRevision, 2);
 
   await collections.dispatch().updateOne({ _id: host.ownerId }, {
-    $set: { operatingMode: "run", operatingGeneration: 1 },
+    $set: { operatingMode: "run", operatingGeneration: 1 }, $inc: { executiveEvents: 1 },
   });
   await collections.jobs().updateOne({ _id: second._id }, { $set: { status: "completed", finishedAt: new Date(now) } });
   now += 6 * 60_000;
-  await restart().reconcile(host, { safetyNet: true });
+  await restart().reconcile(host);
   const run = await collections.jobs().findOne({ executiveReview: true, operatingGeneration: 1 });
   assert.ok(run);
   await collections.jobs().updateOne({ _id: run._id }, { $set: { status: "completed", finishedAt: new Date(now) } });
   now += 59 * 60_000;
-  await restart().reconcile(host, { safetyNet: true });
+  await restart().reconcile(host);
   assert.equal(await collections.jobs().countDocuments({ executiveReview: true, operatingGeneration: 1 }), 1);
 
   now += 60_000;
   await collections.dispatch().updateOne({ _id: host.ownerId }, { $set: { executivePaused: true } });
-  await restart().reconcile(host, { safetyNet: true });
+  await restart().reconcile(host);
   assert.equal(await collections.jobs().countDocuments({ executiveReview: true, operatingGeneration: 1 }), 1);
   await collections.dispatch().updateOne({ _id: host.ownerId }, { $set: { executivePaused: false } });
-  await Promise.all([restart().reconcile(host, { safetyNet: true }), restart().reconcile(host, { safetyNet: true })]);
+  await Promise.all([restart().reconcile(host), restart().reconcile(host)]);
   const planning = await collections.jobs().find({ executiveTrigger: "periodic-planning" }).toArray();
   assert.equal(planning.length, 0);
 });

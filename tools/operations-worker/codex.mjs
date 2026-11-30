@@ -281,6 +281,7 @@ export async function runTurn(server, job, cwd, record, signal, control, scope =
   let timeout;
   let finalResponse = "";
   let finished = false;
+  let preview;
   const output = new Map();
   const headLimit = 48_000;
   const tailLimit = 16_000;
@@ -510,6 +511,19 @@ export async function runTurn(server, job, cwd, record, signal, control, scope =
           params.error?.message || "Unknown error");
         if (method === "item/commandExecution/outputDelta" || method === "item/fileChange/outputDelta") {
           recordOutput(params.itemId, params.delta);
+        }
+        if (job.directCodex && method === "item/started" && item?.type === "agentMessage" && item.phase === "final_answer") {
+          preview = { id: item.id, text: "", emitted: 0, at: 0 };
+        }
+        if (method === "item/agentMessage/delta" && preview && preview.id === params.itemId && preview.emitted < 2400) {
+          preview.text = (preview.text + params.delta).slice(0, 3200);
+          const settled = preview.text.slice(0, Math.max(0, preview.text.length - 600));
+          const boundary = Math.min(2400, settled.search(/\s+\S*$/));
+          if (boundary >= preview.emitted + 120 && Date.now() - preview.at >= 800) {
+            record("activity", "Response preview", preview.text.slice(0, boundary));
+            preview.emitted = boundary;
+            preview.at = Date.now();
+          }
         }
         if (!["item/started", "item/completed"].includes(method) || !item) return;
         if (method === "item/completed") {

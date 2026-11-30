@@ -7,11 +7,10 @@ const { relayJobCapabilities, employeeExecution } = require("./relay-claims");
 const { autonomousClaimFilter, operatingMode, runGeneration } = require("./autonomous-work");
 
 const wakeInterval = 2 * 60_000;
-const defaultReconcileInterval = 5 * 60_000;
 const recentLimit = 500;
 const conditionsPerReview = 40;
 const inFlight = ["queued", "running", "cancelling"];
-const dueJobs = now => ({ $or: [{ status: "queued" }, { status: "scheduled", scheduledAt: { $lte: new Date(now) } }] });
+const queuedExecutions = { status: "queued", seriesId: null, scheduledAt: null };
 
 function boundedSnapshot(snapshot, budget) {
   const bounded = { capacity: snapshot.capacity };
@@ -32,7 +31,6 @@ function boundedSnapshot(snapshot, budget) {
 function createExecutiveService({
   dispatch, jobs, hosts, workforce, records, proposals, objectives, eligibleMissionJobs, eventBatches, online, enabled, clock = Date.now,
   isolatedReviewHostId = () => undefined,
-  reconcileInterval = defaultReconcileInterval,
 }) {
   const paused = (settings, now) => settings?.executivePaused === true || settings?.paused === true ||
     +settings?.maintenanceUntil > now;
@@ -52,7 +50,7 @@ function createExecutiveService({
       jobs().find({ ownerId, status: { $in: ["running", "cancelling"] }, leaseUntil: { $gt: time } },
         { projection: { hostId: 1, title: 1, activeHost: 1, employeeId: 1, "studioActor.id": 1,
           "conversationActor.id": 1 } }).limit(30).toArray(),
-      jobs().find({ ownerId, hostId: host._id, ...isolationFilter(host), ...dueJobs(now) },
+      jobs().find({ ownerId, hostId: host._id, ...isolationFilter(host), ...queuedExecutions },
         { projection: { workerRole: 1, missionId: 1, effort: 1, profile: 1, workspace: 1, executiveReview: 1 } })
         .sort({ createdAt: 1 }).limit(30).toArray(),
       jobs().find({ ownerId, hostId: host._id, executiveReview: { $ne: true },
@@ -121,7 +119,7 @@ function createExecutiveService({
     } }, { upsert: true });
   }
 
-  async function reconcile(host, { safetyNet = false } = {}) {
+  async function reconcile(host) {
     if (!enabled || !compatible(host) || !online(host)) return;
     const ownerId = host.ownerId;
     const now = clock();
@@ -160,11 +158,9 @@ function createExecutiveService({
     const lastActivity = Math.max(+state?.reservation?.at || 0, +previous?.finishedAt || 0);
     if (state && now - lastActivity < wakeInterval) return;
     const notified = eventVersion > (checkpoint?.eventVersion ?? 0);
-    const due = safetyNet && reconcileInterval > 0 &&
-      now - (+checkpoint?.checkedAt || 0) >= reconcileInterval;
     const recoverReview = autonomous && ["failed", "interrupted"].includes(previous?.status) &&
       state.reservation.operatingGeneration === runGeneration(settings) && !state.reservation.recovery;
-    if (state && checkpoint && !notified && !due && !recoverReview &&
+    if (state && checkpoint && !notified && !recoverReview &&
         !checkpoint.pendingConditions?.length && !checkpoint.moreAssignments) return;
 
     // Drain persisted batches before discovery so a backlog cannot overflow the checkpoint.
@@ -237,7 +233,7 @@ function createExecutiveService({
       LEGACY_PROMPT_LIMIT - instructions.length - heading.length);
     const id = randomUUID();
     const next = { hostId: host._id, sessionId: state?.sessionId || id, reservation: {
-      id, at: new Date(now), trigger: !state ? "enrollment" : notified ? "event" : "reconciliation",
+      id, at: new Date(now), trigger: !state ? "enrollment" : "event",
       actor: { id: actors[0]._id, name: actors[0].name, role: "first-mate" },
       model: source.model, workspace: source.workspace, effort: effortFor(host), prompt, outcomeReceipts: true,
       execution: employeeExecution(host, "read-only"),
@@ -305,7 +301,7 @@ function createExecutiveService({
     const relayQueue = host && {
       ownerId, hostId: host._id, ...filters,
       ...isolationFilter(host),
-      $and: [...capabilities, dueJobs(now), autonomousClaimFilter(enabled ? settings : null)],
+      $and: [...capabilities, queuedExecutions, autonomousClaimFilter(enabled ? settings : null)],
       ...(supportsPreflight ? {} : { requiresMissionPreflight: { $ne: true } }),
       ...(settings?.executivePaused ? { executiveReview: { $ne: true } } : {}),
     };

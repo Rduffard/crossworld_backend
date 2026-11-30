@@ -59,6 +59,8 @@ test("direct Codex claims and resumes without workforce or executive services", 
     profile: "read-only", prompt: "Check the repository.", directCodex: true };
   await request("/jobs", { ...submission, id: first }, null, 401);
   await request("/jobs", { ...submission, id: first }, "b".repeat(24), 403);
+  await request("/schedule", { ...submission, id: first }, ownerId, 404);
+  await request("/recurrence", { ...submission, id: first }, ownerId, 404);
   await request("/jobs", { ...submission, id: first, studioTools: true }, ownerId, 400);
   await request("/jobs", { ...submission, id: first, directoryId: "d".repeat(32) }, ownerId, 409);
   await request("/jobs", { ...submission, id: first, effort: "low" }, ownerId, 409);

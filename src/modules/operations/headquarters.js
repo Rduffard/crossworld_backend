@@ -7,7 +7,7 @@ function createHeadquarters({ hosts, jobs, objectives, projects, finance, dispat
     const jobFields = { hostId: 1, status: 1, workspace: 1, title: 1, assigneeName: 1, reviewerName: 1, "studioActor.name": 1, "conversationActor.name": 1 };
     const date = now.toISOString().slice(0, 10);
     const month = date.slice(0, 7);
-    const [devices, jobCounts, approvals, recent, active, next, objectiveCounts, settings, activeProjects, expenses] = await Promise.all([
+    const [devices, jobCounts, approvals, recent, active, objectiveCounts, settings, activeProjects, expenses] = await Promise.all([
       hosts().find({ ...scope, revokedAt: null }, {
         projection: { label: 1, lastSeen: 1, profiles: 1, efforts: 1, usage: 1 },
       }).sort({ label: 1, _id: 1 }).toArray(),
@@ -30,9 +30,6 @@ function createHeadquarters({ hosts, jobs, objectives, projects, finance, dispat
       jobs().find({ ...scope, activeHost: { $type: "string" }, status: { $in: live } }, {
         projection: { ...jobFields, activeHost: 1, leaseUntil: 1, startedAt: 1, "approval.id": 1, "approval.state": 1, "approval.expiresAt": 1, "decision.id": 1 },
       }).toArray(),
-      jobs().find({ ...scope, status: "scheduled" }, {
-        projection: { ...jobFields, scheduledAt: 1 },
-      }).sort({ scheduledAt: 1, _id: 1 }).limit(8).toArray(),
       objectives().aggregate([
         { $match: scope },
         { $group: { _id: "$status", count: { $sum: 1 } } },
@@ -89,7 +86,7 @@ function createHeadquarters({ hosts, jobs, objectives, projects, finance, dispat
       ? await receipts().find({ ownerId, key: { $in: attentionKeys } }, { projection: { key: 1 } }).toArray() : [];
     return {
       observedAt: now, paused: settings?.paused === true,
-      hosts: hostCounts, workforce, approvals, recent, next,
+      hosts: hostCounts, workforce, approvals, recent,
       activeProjects, finance: { month, source: "manual", expenses: expenses.map(item => ({
         currency: item._id, amount: item.amount,
       })) },

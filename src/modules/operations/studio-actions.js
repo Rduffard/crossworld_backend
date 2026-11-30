@@ -69,7 +69,6 @@ function createStudioActions({ proposals, jobs, projects, objectives, workforce,
         ...(item.executiveTrigger ? { executiveTrigger: item.executiveTrigger, createdAt: item.createdAt, startedAt: item.startedAt } : {}),
         ...(["failed", "interrupted"].includes(item.status) ? { read: readKeys.has("incident:" + item._id) } : {}),
       })),
-      schedules: briefing.next.map(item => ({ ...turn(item), scheduledAt: item.scheduledAt })),
     });
   });
 
