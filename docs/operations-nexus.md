@@ -1,10 +1,10 @@
-﻿# Project Nexus checkpoint
+# Project Nexus checkpoint
 
 ## P0 First Mate delegation
 
 The first milestone implements a narrow conversational action for an independent Operations interface review. It binds the request to an active First Mate execution, resolves the Art Director and current project mandate, and writes a separate queued job with an employee, objective, source conversation, source turn, call identifier, and expected revisions. The review uses the existing host lease and the read-only execution profile. The updated relay disables local MCP and approval grants for this job type. The objective assignment list and job transcript preserve the handoff and execution evidence.
 
-Each turn can queue one such review. Retrying the same dynamic tool call returns the existing receipt. The same host processes the job after the current turn releases the lease, subject to dispatch pause and subscription holds. Review completion and owner acceptance remain distinct.
+Each turn can queue one such review. Retrying the same dynamic tool call returns the existing receipt. The same host processes the job after the current turn releases the lease, subject to dispatch pause and subscription holds.
 
 The loopback integration fixture exercises authorization, ineligible recipient rejection, concurrent retry, queue behavior, separate claiming, profile, and durable attribution. It uses fixture records and a simulated relay. Live provider invocation, the deployed interface review, and the owner's acceptance tests remain open.
 

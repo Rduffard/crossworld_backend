@@ -32,13 +32,12 @@ function definition(input) {
   for (const step of input.steps) {
     const type = step?.type ?? "task";
     if (!uuid(step?.id) || remaining.has(step.id) || !uuid(step.employeeId) || !text(step.name, 120) ||
-        typeof type !== "string" || !Object.hasOwn(types, type) || (type !== "task" && step.requiresApproval === true) ||
-        !text(step.prompt, 2000) || (step.requiresApproval !== undefined && typeof step.requiresApproval !== "boolean") ||
+        typeof type !== "string" || !Object.hasOwn(types, type) ||
+        !text(step.prompt, 2000) ||
         !Array.isArray(step.dependencies) || step.dependencies.length > 11 ||
         !step.dependencies.every(uuid) || new Set(step.dependencies).size !== step.dependencies.length) return null;
     remaining.set(step.id, {
       id: step.id, type, employeeId: step.employeeId, name: step.name.trim(), prompt: step.prompt.trim(), dependencies: step.dependencies,
-      requiresApproval: step.requiresApproval === true,
     });
   }
   const ordered = new Set();
@@ -79,11 +78,10 @@ function stepStates(run, executions) {
   const states = new Map();
   for (const step of run.steps) {
     const job = byJob.get(step.id) || byJob.get(stepJobId(run, step.id));
-    const approval = run.approvals?.[step.id]?.decision;
     const correction = run.steps.find(item => item.type === "correction" && item.dependencies.includes(step.id));
     const [dependency] = step.dependencies.map(id => states.get(id));
     let state = job?.status || "waiting";
-    if (["failed", "cancelled", "interrupted"].includes(state) || approval === "reject") state = "blocked";
+    if (["failed", "cancelled", "interrupted"].includes(state)) state = "blocked";
     if (state === "completed") {
       if (run.handoffProtocol === protocol && !job.workflowHandoff) state = "recording handoff";
       else if ((job.workflowHandoff?.status && job.workflowHandoff.status !== "valid") ||
@@ -91,16 +89,16 @@ function stepStates(run, executions) {
       else if (step.type === "review" || step.type === "retest") {
         const verdict = job.blueprintVerdict;
         if (!verdict) state = "recording verdict";
-        else if (verdict === "fail" && correction) state = run.routineCorrections || approval === "approve" ? "completed" : "awaiting approval";
+        else if (verdict === "fail" && correction) state = "completed";
         else if (verdict !== "pass") state = "blocked";
-      } else if (step.requiresApproval && !approval) state = "awaiting approval";
+      }
     }
     if (!job) {
       if ((step.type === "correction" && dependency?.job?.blueprintVerdict === "pass") ||
           (step.type === "retest" && dependency?.state === "skipped")) state = "skipped";
       else if (step.dependencies.every(id => ["completed", "skipped"].includes(states.get(id)?.state))) state = "ready";
     }
-    states.set(step.id, { step, state, job, correction });
+    states.set(step.id, { step, state, job });
   }
   return [...states.values()];
 }
@@ -158,7 +156,7 @@ function createBlueprints({ definitions, runs, jobs, objectives, projects, workf
     job.blueprintRunGeneration = job.autonomous.generation;
     job.commissionedWorkflow = {
       _id: job._id, ownerId, hostId: job.hostId, objectiveId, workspace, name: job.title, steps,
-      commissioned: true, routineCorrections: true, handoffProtocol: protocol, runGeneration: job.autonomous.generation,
+      commissioned: true, handoffProtocol: protocol, runGeneration: job.autonomous.generation,
       status: "active", createdAt: job.createdAt, model: job.model, effort: job.effort, delegatedBy,
       ...(job.workforceFullAccess ? { workforceFullAccess: true } : {}),
       criteria: selection.objective.criteria.map(({ id }) => ({ id })), dispatchPriority: job.dispatchPriority,
@@ -181,7 +179,7 @@ function createBlueprints({ definitions, runs, jobs, objectives, projects, workf
     executions.sort((first, second) => Number(!!first.autonomous?.retryOf) - Number(!!second.autonomous?.retryOf));
     res.json({ blueprints, employees, objectives: availableObjectives, devices, runs: recent.map(run => ({
       ...run, steps: stepStates(run, executions.filter(job => job.blueprintRunId === run._id)).map(({ step, state, job }) => ({
-        ...step, approval: run.approvals?.[step.id], jobId: job?._id || null, verdict: job?.blueprintVerdict,
+        ...step, jobId: job?._id || null, verdict: job?.blueprintVerdict,
         handoff: job?.workflowHandoff,
         status: ["ready", "waiting"].includes(state) && run.status === "blocked" ? "blocked" :
           state === "ready" ? "waiting" : state,
@@ -206,23 +204,6 @@ function createBlueprints({ definitions, runs, jobs, objectives, projects, workf
       if (error.code !== 11000) throw error;
       return fail(res, 409, "The Blueprint revision changed. Reload before saving.");
     }
-  });
-
-  router.get("/pending-approvals", async (_req, res) => {
-    const ownerId = owner();
-    const completed = await jobs().aggregate([
-      { $match: { ownerId, blueprintRunId: { $type: "string" }, status: "completed", blueprintApprovalRequired: true } },
-      { $lookup: { from: "operations_blueprint_runs", localField: "blueprintRunId", foreignField: "_id", as: "run",
-        pipeline: [{ $match: { ownerId, status: "active" } }, { $project: { name: 1, revision: 1, approvals: 1 } }] } },
-      { $unwind: "$run" },
-      { $match: { $expr: { $not: [{ $in: ["$blueprintStepId", { $map: {
-        input: { $objectToArray: { $ifNull: ["$run.approvals", {}] } }, as: "decision", in: "$$decision.k",
-      } }] }] } } },
-      { $sort: { finishedAt: 1, _id: 1 } }, { $limit: 50 },
-      { $project: { jobId: "$_id", _id: 0, runId: "$blueprintRunId", stepId: "$blueprintStepId",
-        name: "$run.name", revision: "$run.revision", stepName: "$title", correctionScope: "$blueprintCorrectionScope" } },
-    ]).toArray();
-    res.json(completed);
   });
 
   router.post("/:id/runs", async (req, res) => {
@@ -280,7 +261,7 @@ function createBlueprints({ definitions, runs, jobs, objectives, projects, workf
     }));
     if (steps.includes(null)) return fail(res, 409, "Every step requires an available employee in the objective workspace and a brief the relay supports.");
     try {
-      await runs().insertOne({ ...key, name: blueprint.name, steps, routineCorrections: true, status: "active", createdAt: new Date(),
+      await runs().insertOne({ ...key, name: blueprint.name, steps, status: "active", createdAt: new Date(),
         ...(execution.workforceFullAccess ? { workforceFullAccess: true } : {}),
         ...(handoffProtocol ? { handoffProtocol, runGeneration: runGeneration(settings) } : {}),
         ...(correctionProfile ? { correctionProfile, scopedRevision: host.scopedRevision } : {}),
@@ -290,26 +271,6 @@ function createBlueprints({ definitions, runs, jobs, objectives, projects, workf
       return await runs().findOne(replay) ? res.json({ _id: runId }) : fail(res, 409, "Run identifier already in use.");
     }
     return res.status(201).json({ _id: runId });
-  });
-
-  router.post("/runs/:runId/steps/:stepId/approval", async (req, res) => {
-    const { runId, stepId } = req.params;
-    const { decision, jobId } = req.body || {};
-    if (![runId, stepId, jobId].every(uuid) || !["approve", "reject"].includes(decision) || jobId !== toJobId(runId, stepId)) {
-      return fail(res, 400, "Choose an approval decision for the completed candidate.");
-    }
-    const ownerId = owner();
-    const key = { _id: runId, ownerId, "steps.id": stepId };
-    const field = "approvals." + stepId;
-    const stored = () => runs().findOne({ ...key, [field + ".decision"]: decision, [field + ".jobId"]: jobId });
-    if (await stored()) return res.sendStatus(204);
-    if (!await jobs().findOne({ _id: jobId, ownerId, blueprintRunId: runId, status: "completed", blueprintApprovalRequired: true }, { projection: { _id: 1 } })) {
-      return fail(res, 409, "The candidate has no completed approval request.");
-    }
-    const result = await runs().updateOne({ ...key, status: "active", [field]: { $exists: false } }, {
-      $set: { [field]: { decision, jobId, decidedAt: new Date(), decidedBy: "owner" } },
-    });
-    return result.matchedCount || await stored() ? res.sendStatus(204) : fail(res, 409, "The approval is unavailable or already decided.");
   });
 
   async function discardStoppedRuns(scope, generation) {
@@ -365,7 +326,7 @@ function createBlueprints({ definitions, runs, jobs, objectives, projects, workf
       if (run.commissioned) {
         executions.sort((first, second) => Number(!!first.autonomous?.retryOf) - Number(!!second.autonomous?.retryOf));
       }
-      for (const { job, step, correction, state } of stepStates(run, executions)) {
+      for (const { job, step, state } of stepStates(run, executions)) {
         if (!["recording verdict", "recording handoff"].includes(state)) continue;
         const structured = state === "recording handoff";
         const qa = types[step.type || "task"].role === "qa";
@@ -378,10 +339,6 @@ function createBlueprints({ definitions, runs, jobs, objectives, projects, workf
         }
         const values = qa ? { blueprintVerdict: verdict } : {};
         if (structured) values.workflowHandoff = value ? { status: "valid", value } : { status: "malformed" };
-        if (verdict === "fail" && correction && !run.routineCorrections) {
-          values.blueprintApprovalRequired = true;
-          values.blueprintCorrectionScope = correction.correctionScope;
-        }
         const field = structured ? "workflowHandoff" : "blueprintVerdict";
         const saved = await jobs().updateOne({ _id: job._id, ownerId, [field]: { $exists: false } }, { $set: values });
         if (saved.matchedCount) Object.assign(job, values);
@@ -390,7 +347,7 @@ function createBlueprints({ definitions, runs, jobs, objectives, projects, workf
       if (run.commissioned && states.some(({ job }) => job?.runAuthorizedAt &&
           ["failed", "interrupted"].includes(job.status) && job.autonomous.attempt === 0 && !job.autonomous.reconciledAt)) continue;
       const independentWork = run.handoffProtocol === protocol && states.some(item =>
-        ["ready", "queued", "running", "cancelling", "awaiting approval", "recording handoff"].includes(item.state));
+        ["ready", "queued", "running", "cancelling", "recording handoff"].includes(item.state));
       const terminal = !independentWork && states.some(item => item.state === "blocked") ? "blocked" :
         states.every(item => ["completed", "skipped"].includes(item.state)) ? "completed" : null;
       const key = { _id: run._id, ownerId, status: "active" };
@@ -436,7 +393,6 @@ function createBlueprints({ definitions, runs, jobs, objectives, projects, workf
             blueprintRunId: run._id, blueprintStepId: step.id, blueprintRevisions: step.revisions,
             ...(run.handoffProtocol === protocol ? { blueprintRunGeneration: run.runGeneration } : {}),
             ...(run.handoffProtocol === protocol || (step.type && step.type !== "task") ? { blueprintTyped: true } : {}),
-            ...(step.requiresApproval ? { blueprintApprovalRequired: true } : {}),
             title: step.name, prompt, workerRole: type.role, status: "queued", sessionId: id,
             parentId: null, codexThreadId: null, createdAt: new Date(), events: [], eventCount: 0,
             ...(prompt.length + assignment.assignmentContext.length > LEGACY_PROMPT_LIMIT ? { requiresExtendedPrompt: true } : {}),

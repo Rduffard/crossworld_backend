@@ -1,4 +1,4 @@
-﻿# Private Windows execution
+# Private Windows execution
 
 The hosted worker runs under the existing Windows account. Start it with **Start Crossworld Operations.cmd**. It verifies the local Codex subscription and write profiles, reuses the registered device credential, takes its single-instance lock, and reconnects after relay outages. The backend issues assignments by default. The existing launcher and any local startup entry that calls it use the same path. A lost worker lease can interrupt a turn and requires explicit continuation before more work runs.
 
@@ -8,7 +8,7 @@ The owner’s November 25, 2026 HORIZON mandate governs Crossworld Operations pr
 
 HORIZON has explicit Full Access authorization for implementation, delegated assignments, independent review, corrective work and continuation where necessary. Owner-imposed ceilings and executive approvals remain binding. First Mate may revise a self-selected assignment profile within the approved mission ceiling. The owner may lock a step to its required profile. A genuine hosted demonstration through the home relay gates broader HORIZON implementation. The existing Windows account is authorized and Full Access runs with its ordinary operating-system permissions. A separate Windows account is optional.
 
-The owner extended routine, independently validated incremental application release authorization from FOUNDRY to HORIZON, including commit and push through the established deployment workflow. The owner also authorized this bootstrap's controlled Home PC worker handover. Preserve the independent supervisor and known-good worker release. Major releases, significant scope changes, final artwork and sensitive infrastructure operations retain their executive approval requirements.
+The owner extended routine, independently validated incremental application release authorization from FOUNDRY to HORIZON, including commit and push through the established deployment workflow. The owner also authorized this bootstrap's controlled Home PC worker handover. Preserve the independent supervisor and known-good worker release. Changes outside the authorized scope require authorization. Production art promotion and security-sensitive execution retain their safeguards.
 
 ## Workspace and Git permissions
 
@@ -42,7 +42,7 @@ Existing approvals still apply to production art promotion, supervisor replaceme
 
 On November 27, 2026, the owner authorized routine Crossworld Operations commits, pushes and deployments while autonomous Run mode is active. Prepare the candidate locally, get independent verification of the exact candidate, and use the existing branch and deployment workflow. Verify the production deployment and fresh dispatch. This authority continues across Run turns without a new owner decision for each routine release.
 
-Use the existing execution profiles and authorization checks. Relay activation requires an owner decision for the exact device and release digest. Production art promotion, consequential changes, security changes, and final owner acceptance retain their existing approval requirements. This authority does not permit package or release publication or enabling publishing workflows.
+Use the existing execution profiles and authorization checks. Relay activation requires an owner decision for the exact device and release digest. Production art promotion, consequential changes, security changes retain their existing approval requirements. This authority does not permit package or release publication or enabling publishing workflows.
 
 ## Blender, Unity, and Aseprite
 

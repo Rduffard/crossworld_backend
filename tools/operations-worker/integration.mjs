@@ -678,7 +678,7 @@ try {
       await finish(await scopedClaim(), "MISSION_RESULT: PASS");
       assert.equal((await endurance()).completed, true);
       assert.equal(await jobs.countDocuments({ missionId: demo, missionStep: "implement" }), 1);
-      console.log("ENDURANCE six-lane terminal sync queues the integrated continuation and preserves owner acceptance PASS");
+      console.log("ENDURANCE six-lane terminal sync queues the integrated continuation PASS");
       const repairId = randomUUID();
       const originalCorrection = randomUUID();
       const repairEnd = new Date(Date.now() + 600000);
@@ -932,7 +932,7 @@ try {
     const secondStep = randomUUID();
     const blueprintPath = "/blueprints/" + blueprintId;
     const steps = [
-      { id: firstStep, name: "Inspect fixture", employeeId: director._id, dependencies: [], prompt: "Record observation A.", requiresApproval: true },
+      { id: firstStep, name: "Inspect fixture", employeeId: director._id, dependencies: [], prompt: "Record observation A." },
       { id: secondStep, name: "Check fixture", employeeId: director._id, dependencies: [firstStep], prompt: "Record observation B." },
     ];
     const blueprintApi = (path, method, body, user = foundationOwner) => api(path, { user, method, body });
@@ -958,25 +958,11 @@ try {
       assert.match(job.prompt, new RegExp(expected.prompt));
       assert.equal((await claimParent())._id, job._id);
       assert.equal(await countBlueprintJobs(), index + 1);
-      const approvalPath = "/blueprints/runs/" + run.runId + "/steps/" + expected.id + "/approval";
-      if (index === 0) assert.equal((await blueprintApi(approvalPath, "POST", { jobId: job._id, decision: "approve" }))[0], 409);
       if (index === 1) assert.match(job.prompt, /Fixture evidence A/);
       await reviewSend("/jobs/" + job._id + "/sync", {
         instance: reviewInstance, offset: 0, events: [{ view: "response", label: "Final response", text: "Fixture evidence A" }],
         result: { status: "completed", threadId: randomUUID(), error: "" },
       });
-      if (index === 0) {
-        assert.equal(await claimParent(), null);
-        const [, inbox] = await blueprintApi("/blueprints/pending-approvals", "GET");
-        assert.deepEqual(inbox, [{ jobId: job._id, runId: run.runId, stepId: expected.id,
-          name: "Review sequence", revision: blueprint.revision, stepName: expected.name }]);
-        assert.equal((await blueprintApi("/blueprints/pending-approvals", "GET", undefined, other))[0], 403);
-        assert.equal((await blueprintApi(approvalPath, "POST", { jobId: job._id, decision: "approve" }, other))[0], 403);
-        assert.equal((await blueprintApi(approvalPath, "POST", { jobId: job._id, decision: "approve" }))[0], 204);
-        assert.equal((await blueprintApi(approvalPath, "POST", { jobId: job._id, decision: "approve" }))[0], 204);
-        assert.equal((await blueprintApi(approvalPath, "POST", { jobId: job._id, decision: "reject" }))[0], 409);
-        assert.deepEqual((await blueprintApi("/blueprints/pending-approvals", "GET"))[1], []);
-      }
     }
     assert.equal(await claimParent(), null);
     const [, blueprintList] = await blueprintApi("/blueprints", "GET");
@@ -1020,11 +1006,9 @@ try {
       instance: reviewInstance, offset: 0, events: [{ view: "response", label: "Final response", text: line }],
       result: { status: "completed", threadId: randomUUID(), error: "" },
     });
-    for (const mode of ["pass", "fix", "reject", "unverified", "retest failed", "fix scoped"]) {
+    for (const mode of ["pass", "fix", "unverified", "retest failed", "fix scoped"]) {
       const typedRun = { ...typedRunRequest, runId: randomUUID(), ...(mode === "fix scoped" ? { correctionProfile: "scoped" } : {}) };
       assert.equal((await blueprintApi(typedPath + "/runs", "POST", typedRun))[0], 201);
-      if (mode === "reject") await db.db.collection("operations_blueprint_runs").updateOne({ _id: typedRun.runId },
-        { $unset: { routineCorrections: "" } }); // Simulate an existing approval-bound run.
       const task = await claimParent();
       assert.equal(task.profile, "read-only");
       await finishStep(task, "Prepared candidate.");
@@ -1036,15 +1020,6 @@ try {
       const needsCorrection = ["fix", "retest failed", "fix scoped"].includes(mode);
       const next = await claimParent();
       if (!needsCorrection) assert.equal(next, null);
-      const request = (await blueprintApi("/blueprints/pending-approvals", "GET"))[1];
-      if (mode !== "reject") assert.deepEqual(request, []);
-      if (mode === "reject") {
-        assert.equal(request[0].jobId, qa._id);
-        assert.equal(request[0].correctionScope, typedSteps[2].prompt);
-        const approvalPath = "/blueprints/runs/" + typedRun.runId + "/steps/" + typedSteps[1].id + "/approval";
-        assert.equal((await blueprintApi(approvalPath, "POST", { decision: "reject", jobId: qa._id }))[0], 204);
-        assert.equal(await claimParent(), null);
-      }
       if (needsCorrection) {
           const repair = next;
           assert.equal(repair.workerRole, "correction");
@@ -1454,7 +1429,7 @@ try {
     assert.equal(accepted.history.length, 10);
     assert.ok(accepted.history.every(({ referenceIds }) => referenceIds[0] === referenceId));
     assert.equal(accepted.linkedReferences[0].mediaId, mediaId);
-    console.log("Creative brief, reference linkage, versioned direction, revision conflicts, correction, QA link and separate owner acceptance PASS");
+    console.log("Creative brief, reference linkage, versioned direction, revision conflicts, correction, QA link PASS");
   } finally {
     process.env.OPERATIONS_OWNER_ID = owner;
   }

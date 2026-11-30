@@ -229,9 +229,6 @@ function createRouter({
       jobs().createIndex({ ownerId: 1, hostId: 1, blueprintRunGeneration: 1, createdAt: 1, _id: 1 }, {
         partialFilterExpression: { commissionedWorkflow: { $exists: true } },
       }),
-      jobs().createIndex({ ownerId: 1, status: 1, finishedAt: 1 }, {
-        partialFilterExpression: { blueprintApprovalRequired: true },
-      }),
       jobs().createIndex({ ownerId: 1, hostId: 1, status: 1, createdAt: 1 }),
       jobs().createIndex({ ownerId: 1, objectiveId: 1, reviewOf: 1 }, {
         unique: true, partialFilterExpression: { workerRole: "correction", reviewOf: { $type: "string" } },

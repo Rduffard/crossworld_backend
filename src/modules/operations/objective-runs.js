@@ -68,14 +68,6 @@ async function responseMarker(job, batches, marker) {
   return await lastResponseLine(job, batches) === marker;
 }
 
-async function deliveryQaEvidence(job, objectiveId, batches) {
-  if (job?.objectiveId !== objectiveId || job.executiveAssignmentType !== "qa" ||
-      !(job.commissionedAssignment ? job.blueprintVerdict === "pass" :
-        await responseMarker(job, batches, "QA_VERDICT: PASS"))) return "";
-  const { response } = await resultExcerpt(job, batches, { limit: 8000 });
-  return response.replace(/^QA_VERDICT: PASS\s*$/m, "").trim() ? response : "";
-}
-
 function createObjectiveRuns({ jobs, objectives, projects, workforce, hosts, owner, workerEnabled, jobView, hostLimit, upgradeMessage, ensureIndexes, inMaintenance }) {
   const router = express.Router();
 
@@ -163,4 +155,4 @@ function createObjectiveRuns({ jobs, objectives, projects, workforce, hosts, own
   return router;
 }
 
-module.exports = { createObjectiveRuns, precedingResult, deliveryQaEvidence, responseMarker, lastResponseLine };
+module.exports = { createObjectiveRuns, precedingResult, responseMarker, lastResponseLine };
