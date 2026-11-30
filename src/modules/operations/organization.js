@@ -2,7 +2,7 @@ const { createHash, randomUUID } = require("node:crypto");
 const express = require("express");
 
 const initiative = "leviathan-ii-unchained";
-const mandate = "Maintain project visual direction and evaluation criteria. Delegate specialist experiments, review technical and artistic evidence separately, reject inadequate candidates, request revisions and recommend verified candidates for owner acceptance.";
+const mandate = "Maintain project visual direction and evaluation criteria. Delegate specialist experiments, review technical and artistic evidence separately, reject inadequate candidates, request revisions and report verified candidates.";
 const authority = "First Mate supervises operational execution. The owner controls approved creative direction, candidate acceptance and production promotion. Keep experiments in the Workshop. Preserve failed approaches and require independent verification before recommending acceptance.";
 const trouserEvidence = "Loom Art Intelligence/07_Experiments/active/trouser_research_log.md";
 const garmentGates = "Loom Art Intelligence/06_Validation/acceptance_criteria/archetype_gates.md";
@@ -93,7 +93,7 @@ async function planFoundation({ workforce, projects, objectives }, ownerId) {
   const firstMate = await role("first-mate", "First Mate", "Coordinate studio operations and report to the owner.", [firstMateEvidence]);
   const barnaby = await employee("barnaby", "Barnaby", firstMate, null, null, "development",
     "Coordinate studio execution, identify blockers, route independent verification and bring decisions to the owner.",
-    "Use approved capabilities and report actual outcomes. Keep independent review and owner acceptance distinct.", [firstMateEvidence, authorization]);
+    "Use approved capabilities and report actual outcomes. Use independent verification to establish completion.", [firstMateEvidence, authorization]);
   const director = await role("art-director", "Art Director", mandate, [authorization, garmentGates]);
   const iona = await employee("art-director", "Iona Keel", director, creative, barnaby, "development", operationsDesign, authority,
     [releaseAuthorization, authorization]);
@@ -135,7 +135,7 @@ async function planFoundation({ workforce, projects, objectives }, ownerId) {
     entry.employeeId === iona.id && entry.projectId === operations.id && entry.objectiveId === design.id &&
     entry.status === "assigned", [iona, operations, design]);
   const clothing = await objective("character-clothing", sanguine, "Establish a repeatable character clothing pipeline",
-    "Reproduce the four-panel neutral baseline on a disposable Workshop fixture. The strongest documented 60° correction still had 14 face crossings despite zero vertex-depth hits. Static shirt and waistcoat clearance does not verify sleeves in motion. Use the Loom Workshop to test repeatability. The Dashing Corsair candidate awaits owner acceptance.",
+    "Reproduce the four-panel neutral baseline on a disposable Workshop fixture. The strongest documented 60° correction still had 14 face crossings despite zero vertex-depth hits. Static shirt and waistcoat clearance does not verify sleeves in motion. Use the Loom Workshop to test repeatability.",
     [
       "Reproduce the neutral trouser fit and independently validate the pelvis, rise, inseam, marked openings and coverage.",
       "Record garment-body face crossings, coverage and the worst edge stretch at 45°, 50°, 55° and 60°. Demonstrate zero detected face crossings at the listed angles before recommending the method.",

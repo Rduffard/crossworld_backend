@@ -52,7 +52,7 @@ const enduranceRequirements = {
   "284d5334-304b-4b1a-9ac7-62c6a7043d87": "Exercise persistent First Mate conversations and mobile oversight, including refresh and reconnect.",
   "ff7c3c31-20e8-4428-9869-1e81d3ff0364": "Exercise production management and knowledge workflows with persisted studio records.",
   "49af8686-5469-429b-beec-0b23cb310dec": "Exercise the Virtual Headquarters vertical slice with live studio records and narrow layouts.",
-  "6357a9a4-0702-4df9-bb0b-b3252117a671": "Demonstrate production dispatch, correction, separate QA and inspectable evidence on the private mobile operations objective. Present the verified evidence for owner acceptance.",
+  "6357a9a4-0702-4df9-bb0b-b3252117a671": "Demonstrate production dispatch, correction, separate QA and inspectable evidence on the private mobile operations objective.",
 };
 
 async function migrateEndurance({ ownerId, records, objectives, projects }) {
@@ -78,8 +78,7 @@ async function migrateEndurance({ ownerId, records, objectives, projects }) {
       criteria: ["Record an inspectable result and a separate independent verification of the exact deliverable."],
     } });
     await insertOnce(objectives(), {
-      ...record, autonomousMigration: { initiativeId: enduranceInitiative, missionId: mission._id, dependencies,
-        ownerAcceptance: integrated },
+      ...record, autonomousMigration: { initiativeId: enduranceInitiative, missionId: mission._id, dependencies },
     });
   }
   return true;
@@ -111,7 +110,7 @@ async function reconcileAutonomous({ settings, ownerId, hostId, jobs, objectives
           objectiveRevision: objective.revision, checkedAt: new Date() };
         await objectives().updateOne(filter, { $set: {
           autonomousVerification: verification,
-          ...(verified ? { autonomousDelivery: { qaJobId: job._id, sourceJobId: source._id,
+          ...(verified ? { status: "completed", completedAt: verification.checkedAt, updatedAt: verification.checkedAt, autonomousDelivery: { qaJobId: job._id, sourceJobId: source._id,
             objectiveRevision: objective.revision, verifiedAt: new Date(), criterionCoverage: coverage.covered } } : {}),
         }, ...(!verified && objective.autonomousDelivery?.objectiveRevision === objective.revision ? { $unset: { autonomousDelivery: "" } } : {}) });
       }

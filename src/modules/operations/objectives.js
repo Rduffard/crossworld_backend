@@ -1,6 +1,5 @@
 const { randomUUID } = require("node:crypto");
 const express = require("express");
-const { deliveryQaEvidence } = require("./objective-runs");
 
 const idPattern = /^[a-f\d-]{36}$/;
 const nonempty = (value, limit) =>
@@ -18,12 +17,12 @@ function objectiveInput(value) {
 function objectiveRecord({ input, ownerId, projectId, id = randomUUID(), now = new Date() }) {
   return {
     _id: id, ownerId, ...input, status: "active", ...(projectId ? { projectId } : {}),
-    criteria: input.criteria.map(criterion => ({ id: randomUUID(), text: criterion, review: null })),
+    criteria: input.criteria.map(criterion => ({ id: randomUUID(), text: criterion })),
     createdAt: now, updatedAt: now, revision: 0,
   };
 }
 
-function createObjectives({ records, projects, jobs, jobView, owner, eventBatches }) {
+function createObjectives({ records, projects, jobs, jobView, owner }) {
   const router = express.Router();
 
   router.get("/", async (req, res) => {
@@ -62,55 +61,6 @@ function createObjectives({ records, projects, jobs, jobView, owner, eventBatche
     const objective = await records().findOne({ _id: req.params.id, ownerId: owner() }, { projection: { ownerId: 0 } });
     if (!objective) return res.status(404).json({ message: "Objective not found." });
     return res.json(objective);
-  });
-
-  router.post("/:id/criteria/:criterionId/review", async (req, res) => {
-    const { decision, evidence, revision, qaJobId } = req.body || {};
-    const { id, criterionId } = req.params;
-    if (!idPattern.test(id) || !idPattern.test(criterionId) ||
-        !["accepted", "rejected"].includes(decision) || !nonempty(evidence, 1200) ||
-        !Number.isSafeInteger(revision) || revision < 0 ||
-        (qaJobId !== undefined && (typeof qaJobId !== "string" || !idPattern.test(qaJobId)))) {
-      return res.status(400).json({ message: "Provide an acceptance decision and its evidence." });
-    }
-    const filter = { _id: id, ownerId: owner(), status: "active", revision };
-    if (qaJobId) {
-      filter["autonomousDelivery.qaJobId"] = qaJobId;
-      filter["autonomousDelivery.objectiveRevision"] = revision;
-      filter["autonomousDelivery.verifiedAt"] = { $type: "date" };
-      filter["autonomousDelivery.criterionCoverage.id"] = criterionId;
-      filter["autonomousMigration.ownerAcceptance"] = true;
-    }
-    const objective = await records().findOne(filter);
-    if (!objective?.criteria.some((criterion) => criterion.id === criterionId)) {
-      return res.status(409).json({ message: "The objective or criterion changed. Reload the latest record." });
-    }
-    if (objective.autonomousMigration?.ownerAcceptance && !qaJobId) {
-      return res.status(409).json({ message: "Review the current independently verified delivery in Approvals." });
-    }
-    if (qaJobId) {
-      const qa = await jobs().findOne({ _id: qaJobId, ownerId: filter.ownerId, objectiveId: id, status: "completed" });
-      if (!await deliveryQaEvidence(qa, id, eventBatches())) {
-        return res.status(409).json({ message: "Independent QA evidence is unavailable for this delivery." });
-      }
-    }
-    const now = new Date();
-    const review = { decision, evidence: evidence.trim(), at: now, ...(qaJobId ? { qaJobId } : {}) };
-    const criteria = objective.criteria.map((criterion) =>
-      criterion.id === criterionId ? { ...criterion, review } : criterion);
-    const complete = criteria.every((criterion) => criterion.review?.decision === "accepted" &&
-      (!qaJobId || criterion.review.qaJobId === qaJobId));
-    const updates = { criteria, updatedAt: now, ...(complete ? { status: "completed", completedAt: now } : {}) };
-    if (qaJobId && decision === "accepted" && !complete) {
-      updates["autonomousDelivery.objectiveRevision"] = revision + 1;
-    }
-    const saved = await records().updateOne(filter, {
-      $set: updates,
-      $push: { reviewHistory: { criterionId, ...review } },
-      $inc: { revision: 1 },
-    });
-    if (!saved.matchedCount) return res.status(409).json({ message: "The objective changed. Reload the latest record." });
-    return res.sendStatus(204);
   });
 
   return router;

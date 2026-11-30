@@ -34,7 +34,7 @@ for (const fullAccess of [false, true]) test("Run commissions independent workfl
   await workforce.insertMany([{ ...employee("first-mate"), _id: actor.id }, lead, engineer, reviewer]);
   await db.collection("operations_projects").insertOne({ _id: projectId, ownerId, status: "active", workspace: "development", revision: 0 });
   await objectives.insertOne({ _id: objectiveId, projectId, ownerId, status: "active", revision: 0, title: "Fixture deliverable",
-    priority: "high", autonomousMigration: { ownerAcceptance: true },
+    priority: "high",
     criteria: [{ id: firstCriterion, text: "Verify the fixture" }, { id: secondCriterion, text: "Confirm evidence" }] });
   await db.collection("operations_hosts").insertOne({ _id: hostId, ownerId, instance, lastSeen: new Date(), revokedAt: null,
     profiles: ["read-only", "development"], efforts: ["low"], boundedCorrections: true, backgroundReviews: true,
@@ -99,8 +99,6 @@ for (const fullAccess of [false, true]) test("Run commissions independent workfl
   assert.equal((await objectives.findOne({ _id: objectiveId })).autonomousDelivery, undefined);
   assert.equal((await objectives.findOne({ _id: objectiveId })).autonomousVerification.status, "partial");
   assert.deepEqual((await objectives.findOne({ _id: objectiveId })).autonomousVerification.outstanding, [secondCriterion]);
-  const approvals = () => send("/approvals/autonomous-deliveries", "GET");
-  assert.deepEqual(await approvals(), []);
   const reactivateFirstMate = () => jobs.updateOne({ _id: firstMate }, { $set: { status: "running", activeHost: hostId,
     leaseUntil: new Date(Date.now() + 60_000) } });
   await reactivateFirstMate();
@@ -117,42 +115,7 @@ for (const fullAccess of [false, true]) test("Run commissions independent workfl
     events: [{ view: "response", text: "Fixture checked independently\nQA_CRITERIA " + JSON.stringify([firstCriterion, secondCriterion].map(id => ({ id, verdict: "pass", evidence: "Fixture checked independently" }))) + "\nQA_VERDICT: PASS" }] });
   await router.reconcileOperations();
   assert.equal((await objectives.findOne({ _id: objectiveId })).autonomousDelivery.qaJobId, retest.assignmentId);
-  const [delivery] = await approvals();
-  assert.equal(delivery._id, objectiveId);
-  assert.equal(delivery.autonomousDelivery.sourceJobId, correction.assignmentId);
-  assert.match(delivery.qaEvidence, /Fixture checked independently/);
-  const decision = { decision: "accepted", evidence: "Fixture receipt", revision: 0 };
-  const accept = (criterion, fields, status) =>
-    send(`/objectives/${objectiveId}/criteria/${criterion}/review`, "POST", fields, status);
-  await accept(firstCriterion, decision, 409);
-  await accept(firstCriterion, { ...decision, qaJobId: review.assignmentId }, 409);
-  const verified = { ...decision, qaJobId: retest.assignmentId };
-  await accept(firstCriterion, verified, 204);
-  assert.equal((await approvals())[0].revision, 1);
-  await accept(secondCriterion, verified, 409);
-  await accept(secondCriterion, { ...verified, revision: 1, decision: "rejected" }, 204);
-  assert.deepEqual(await approvals(), []);
-
-  const replacementQa = randomUUID();
-  await objectives.updateOne({ _id: objectiveId }, { $set: {
-    "autonomousDelivery.qaJobId": replacementQa, "autonomousDelivery.objectiveRevision": 2,
-  } });
-  const replacementDecision = { ...decision, qaJobId: replacementQa, revision: 2 };
-  assert.equal((await approvals())[0].qaEvidence, "");
-  await accept(secondCriterion, replacementDecision, 409);
-  await jobs.insertOne({ _id: replacementQa, ownerId, objectiveId: randomUUID(), status: "completed",
-    executiveAssignmentType: "qa", eventCount: 1, events: [{ view: "response", text: "Replacement verified\nQA_VERDICT: PASS" }] });
-  assert.equal((await approvals())[0].qaEvidence, "");
-  await accept(secondCriterion, replacementDecision, 409);
-  await jobs.updateOne({ _id: replacementQa }, { $set: { objectiveId } });
-  assert.match((await approvals())[0].qaEvidence, /Replacement verified/);
-  await accept(secondCriterion, replacementDecision, 204);
-  assert.equal((await approvals())[0].revision, 3);
-  assert.equal((await objectives.findOne({ _id: objectiveId })).status, "active");
-  await accept(firstCriterion, { ...replacementDecision, revision: 3 }, 204);
-  assert.deepEqual(await approvals(), []);
   assert.equal((await objectives.findOne({ _id: objectiveId })).status, "completed");
-
   await db.collection("operations_hosts").updateOne({ _id: hostId }, { $set: {
     blueprintBranches: true, extendedPrompts: true,
     ...(fullAccess ? { workforceFullAccess: true, profiles: ["read-only", "development", "full-access"] } : {}),
@@ -225,7 +188,7 @@ for (const fullAccess of [false, true]) test("Run commissions independent workfl
   assert.equal(automaticRetest.autonomous.sourceJobId, automaticCorrection._id);
   assert.equal(retestClaim.profile, fullAccess ? "full-access" : "read-only");
   await sync(automaticRetest, criterionLine() + "\n" + handoff({ qaVerdict: "pass" }));
-  assert.equal((await approvals())[0].autonomousDelivery.qaJobId, automaticRetest._id);
+  assert.equal((await objectives.findOne({ _id: objectiveId })).autonomousDelivery.qaJobId, automaticRetest._id);
   assert.equal((await db.collection("operations_blueprint_runs").findOne({ _id: implementation._id })).status, "completed");
   assert.equal(await jobs.countDocuments({ blueprintRunId: implementation._id }), 5);
   assert.equal(await jobs.countDocuments({ blueprintRunId: implementation._id, commissionedOutcome: { $exists: true } }), 1);

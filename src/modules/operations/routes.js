@@ -20,7 +20,7 @@ const { createReferences } = require("./references");
 const { resolveAssignment, assignmentFields } = require("./assignments");
 const { employeeContext } = require("./employee-context");
 const { createStudioActions, operationsReviewId } = require("./studio-actions");
-const { createObjectiveRuns, precedingResult, deliveryQaEvidence, responseMarker } = require("./objective-runs");
+const { createObjectiveRuns, precedingResult, responseMarker } = require("./objective-runs");
 const { reconcileParentContinuations } = require("./parent-continuation");
 const { createExecutiveService } = require("./executive-service");
 const { autonomousClaimFilter, autonomousScope, discardStoppedWork, operatingMode, operatingModes,
@@ -977,7 +977,7 @@ function createRouter({
   router.use("/organization", createOrganization({ workforce, projects, objectives, owner }));
   router.use("/projects", createProjects({ records: projects, owner }));
   router.use("/media", media.browser);
-  router.use("/objectives", createObjectives({ records: objectives, projects, jobs, jobView, owner, eventBatches }));
+  router.use("/objectives", createObjectives({ records: objectives, projects, jobs, jobView, owner }));
   router.use("/knowledge", createKnowledge({ records: knowledge, projects, owner }));
   router.use("/finance", createFinance({ records: finance, projects, owner }));
   router.use("/creative", createCreative({
@@ -1118,26 +1118,6 @@ function createRouter({
       githubEnabled: governance.available, toolsEnabled: governance.toolsAvailable, workerEnabled,
       policy: await governance.config(owner()), requests: await governance.list(owner()),
     });
-  });
-  router.get("/approvals/autonomous-deliveries", async (_req, res) => {
-    const ownerId = owner();
-    const pending = await objectives().find({
-      ownerId, status: "active", "autonomousMigration.ownerAcceptance": true,
-      "autonomousDelivery.verifiedAt": { $type: "date" }, "autonomousDelivery.criterionCoverage": { $exists: true },
-      $expr: { $eq: ["$autonomousDelivery.objectiveRevision", "$revision"] },
-    }, { projection: { title: 1, criteria: 1, revision: 1, autonomousDelivery: 1 } })
-      .sort({ "autonomousDelivery.verifiedAt": -1 }).limit(20).toArray();
-    if (!pending.length) return res.json([]);
-    const reviews = await jobs().find({
-      ownerId, status: "completed", _id: { $in: pending.map(delivery => delivery.autonomousDelivery.qaJobId) },
-    }, { projection: { objectiveId: 1, eventCount: 1, events: 1, status: 1, workerRole: 1, executiveAssignmentType: 1,
-      commissionedAssignment: 1, blueprintVerdict: 1 } }).toArray();
-    const reviewsById = new Map(reviews.map(review => [review._id, review]));
-    res.json(await Promise.all(pending.map(async delivery => {
-      const review = reviewsById.get(delivery.autonomousDelivery.qaJobId);
-      const qaEvidence = await deliveryQaEvidence(review, delivery._id, eventBatches());
-      return { ...delivery, qaEvidence };
-    })));
   });
   router.patch("/approvals/policy", async (req, res) => {
     const status = await governance.configure(owner(), req.body?.revision, req.body?.modes, req.body?.toolModes);

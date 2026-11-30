@@ -3,7 +3,7 @@ const express = require("express");
 const pageSize = 40;
 const eventSources = [
   { type: "objective-opened", group: "objective", date: "createdAt" },
-  { type: "objective-accepted", group: "objective", date: "completedAt" },
+  { type: "objective-completed", group: "objective", date: "completedAt" },
   { type: "turn-queued", group: "job", date: "createdAt" },
   { type: "turn-started", group: "job", date: "startedAt" },
   { type: "turn-finished", group: "job", date: "finishedAt" },

@@ -1872,25 +1872,8 @@ try {
       criteria: ["Output includes the expected marker", "Output includes a validation report"],
     };
     assert.equal((await api("/objectives", { method: "POST", body: objectiveRequest, user: other }))[0], 403);
-    const [createdObjective, objective] = await api("/objectives", { method: "POST", body: objectiveRequest });
+    const [createdObjective] = await api("/objectives", { method: "POST", body: objectiveRequest });
     assert.equal(createdObjective, 201);
-    const objectivePath = `/objectives/${objective._id}`;
-    const fetchObjective = async () => (await api(objectivePath))[1];
-    const [marker, report] = (await fetchObjective()).criteria;
-    const review = (criterion, decision, evidence, revision, user = owner) =>
-      api(`${objectivePath}/criteria/${criterion.id}/review`, { method: "POST", body: { decision, evidence, revision }, user });
-    assert.equal((await review(marker, "accepted", "Expected marker observed.", 0, other))[0], 403);
-    assert.equal((await review(marker, "accepted", "Expected marker observed.", 0))[0], 204);
-    assert.equal((await review(report, "accepted", "Stale revision.", 0))[0], 409);
-    assert.equal((await review(report, "rejected", "No validation report supplied.", 1))[0], 204);
-    assert.equal((await fetchObjective()).status, "active");
-    assert.equal((await review(report, "accepted", "", 2))[0], 400);
-    assert.equal((await review(report, "accepted", "Corrected deliverable includes the report.", 2))[0], 204);
-    const completedObjective = await fetchObjective();
-    assert.equal(completedObjective.status, "completed");
-    assert.deepEqual(completedObjective.reviewHistory.map((entry) => entry.decision), ["accepted", "rejected", "accepted"]);
-    console.log("Objective authorization, revision checks, evidence and completion gate PASS");
-
     const scenario = liveObjectiveRuns ? {
       title: "Leviathan disposable live QA",
       instruction: "Inspect the disposable candidate. The report must explicitly identify each marker as present or missing.",
@@ -2026,17 +2009,6 @@ try {
     assert.ok(activity.some((event) => event.sourceId === retest.id && event.type === "turn-finished" && event.status === "completed"));
     assert.ok(activity.every((event, index) => index === 0 || Date.parse(activity[index - 1].at) >= Date.parse(event.at)));
     assert.deepEqual((await api("/activity?type=knowledge-recorded"))[1].map((event) => event.sourceId), [storedNote._id]);
-    const [, activeObjective] = await api("/objectives/" + orchestration._id);
-    for (const [revision, criterion] of activeObjective.criteria.entries()) {
-      const reviewed = await api("/objectives/" + orchestration._id + "/criteria/" + criterion.id + "/review", {
-        method: "POST", body: { decision: "accepted", evidence: "Confirmed against the independent retest transcript.", revision },
-      });
-      assert.equal(reviewed[0], 204);
-    }
-    assert.equal((await api("/objectives/" + orchestration._id))[1].status, "completed");
-    assert.ok((await api("/activity?type=objective-accepted"))[1].some((event) => event.sourceId === orchestration._id));
-    console.log("Dependent QA, First Mate, AIR, correction, retest, and owner acceptance gate PASS");
-
     const projectSettings = {
       name: "Disposable project", description: "Project and workforce verification.", workspace: "development",
       instructions: "Preserve the disposable file.", repositories: ["crossworld_backend"], status: "active",
