@@ -74,7 +74,7 @@ async function migrateEndurance({ ownerId, records, objectives, projects }) {
     const record = objectiveRecord({ ownerId, id, projectId: project._id, input: {
       title: mission.title, priority: integrated ? "normal" : "high",
       instruction: enduranceRequirements[mission._id] +
-        " Reuse prior exact candidates and passing evidence where applicable. Preserve historical results and production approval gates.",
+        " Reuse prior exact candidates and passing evidence where applicable. Preserve historical evidence and execution authorization.",
       criteria: ["Record an inspectable result and a separate independent verification of the exact deliverable."],
     } });
     await insertOnce(objectives(), {

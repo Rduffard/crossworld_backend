@@ -109,7 +109,7 @@ async function planFoundation({ workforce, projects, objectives }, ownerId) {
   async function objective(key, project, title, instruction, criteria, sources, status = "active") {
     return add(objectives, `objective-${key}`, title, [{ projectId: project.id, title: exact(title) }], {
       projectId: project.id, title, priority: "high", status, instruction, revision: 0,
-      criteria: criteria.map((text) => ({ id: randomUUID(), text, review: null })),
+      criteria: criteria.map((text) => ({ id: randomUUID(), text })),
     }, sources, (entry) => entry.projectId === project.id, [project]);
   }
   await objective("operations-reliability", operations, "Verify private mobile studio operations",
