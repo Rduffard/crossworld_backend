@@ -1977,11 +1977,9 @@ try {
       method: "PUT", body: { ...profile, status: "paused", revision: 0 },
     }))[0], 204);
     const futureId = randomUUID();
-    assert.equal((await api("/schedule", { method: "POST", body: {
-      id: futureId, hostId: device.id, workspace: "development", model: "gpt-6.2-sol", effort: "low",
-      prompt: "Future dependency fixture", scheduledAt: Date.now() + 60_000,
-    } }))[0], 201);
     const jobs = db.db.collection("operations_jobs");
+    await jobs.insertOne({ _id: futureId, ownerId: owner, hostId: device.id, status: "running",
+      leaseUntil: new Date(Date.now() + 60_000) });
     const blockedIds = Array.from({ length: 51 }, () => randomUUID());
     await jobs.insertMany(blockedIds.map((_id) => ({
       _id, ownerId: owner, hostId: device.id, status: "waiting", parentId: futureId, createdAt: new Date(0),
@@ -1990,8 +1988,7 @@ try {
     await api("/dispatch", { method: "PATCH", body: { paused: false } });
     assert.equal((await settle(unavailable.id)).status, "interrupted");
     assert.equal(launchCount, beforeUnavailable);
-    await api("/schedule/" + futureId, { method: "DELETE" });
-    await jobs.deleteMany({ _id: { $in: blockedIds } });
+    await jobs.deleteMany({ _id: { $in: [futureId, ...blockedIds] } });
     if (!liveObjectiveRuns) {
       const noCorrection = { ...mate, id: randomUUID(), sourceId: retest.id };
       assert.equal((await createRun(noCorrection))[0], 201);
