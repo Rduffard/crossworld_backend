@@ -181,6 +181,7 @@ export function backendClient(base, token) {
 export const { redact } = diagnostics;
 
 export async function runWorker({ send, efforts, execute, token, signal, profiles, getUsage, getResources, mediaStorage,
+  directDirectories, directModels,
   mediaOutput = false, artifactImport = false, boundedCorrections = false, browserVerification = false, employeeConversations = false, backgroundReviews = false,
   relayVersion, supervised = false, isolatedReviewSnapshot = false, blueprintBranches = false, scopedRevision, workforceFullAccess = false,
   draining = () => false, reportHeartbeat, getMissionPreflights, log = console.log }) {
@@ -307,6 +308,9 @@ export async function runWorker({ send, efforts, execute, token, signal, profile
             mediaUsage: mediaStorage?.latestUsage(),
             resources: getResources?.(),
             relayVersion, supervised, isolatedReviewSnapshot, blueprintBranches,
+            directDirectories: directDirectories?.map(directory => ({ ...directory,
+              profiles: directory.profiles.filter(profile => advertisedProfiles?.includes(profile)) })),
+            directModels,
             workforceFullAccess: workforceFullAccess && advertisedProfiles?.includes("full-access"),
             ...(getMissionPreflights ? { missionPreflights: getMissionPreflights() } : {}),
             ...(advertisedProfiles?.includes("scoped") ? { scopedRevision } : {}),
@@ -380,18 +384,19 @@ function localSessions(deviceId) {
   try { content = readFileSync(ledger, "utf8"); }
   catch (error) { if (error.code !== "ENOENT") throw error; }
   for (const line of content.split("\n").filter(Boolean)) {
-    const { threadId, workspace, profile = "read-only", scopedRevision } = JSON.parse(line);
-    threads.set(threadId, { workspace, profile, scopedRevision });
+    const { threadId, workspace, profile = "read-only", scopedRevision, directoryId } = JSON.parse(line);
+    threads.set(threadId, { workspace, profile, scopedRevision, directoryId });
   }
   return {
-    allows: (threadId, workspace, profile, scopedRevision) => {
+    allows: (threadId, workspace, profile, scopedRevision, directoryId) => {
       const saved = threads.get(threadId);
-      return saved?.workspace === workspace && saved?.profile === profile && saved?.scopedRevision === scopedRevision;
+      return saved?.workspace === workspace && saved?.profile === profile && saved?.scopedRevision === scopedRevision &&
+        saved?.directoryId === directoryId;
     },
-    remember(threadId, workspace, profile, scopedRevision) {
+    remember(threadId, workspace, profile, scopedRevision, directoryId) {
       if (threads.has(threadId)) return;
-      appendFileSync(ledger, JSON.stringify({ threadId, workspace, profile, scopedRevision }) + "\n", { flush: true });
-      threads.set(threadId, { workspace, profile, scopedRevision });
+      appendFileSync(ledger, JSON.stringify({ threadId, workspace, profile, scopedRevision, directoryId }) + "\n", { flush: true });
+      threads.set(threadId, { workspace, profile, scopedRevision, directoryId });
     },
   };
 }
@@ -439,6 +444,7 @@ async function startWorker(draining = () => false) {
   }));
   const probe = new AppServer(exe, workspaces.development);
   let efforts;
+  let directModels;
   let usage;
   const observeUsage = (rateLimits) => {
     if (rateLimits?.limitId != null && rateLimits.limitId !== "codex") return;
@@ -466,6 +472,7 @@ async function startWorker(draining = () => false) {
     await probe.initialize();
     efforts = await probe.capabilities();
     if (!efforts.length) throw new Error("No supported reasoning efforts were reported.");
+    if (!isolatedRoot) directModels = await probe.directModels().catch(() => []);
     await refreshUsage(probe);
     console.log(`${version} · ChatGPT sign-in verified · ${model} (${efforts.join(", ")})`);
     console.log("Authorized workspaces:", ...Object.values(workspaces));
@@ -522,6 +529,26 @@ async function startWorker(draining = () => false) {
     return;
   }
   if (draining()) return;
+  const directDirectories = new Map();
+  if (!isolatedRoot) {
+    for (const [workspace, directories] of Object.entries({
+      development: [workspaces.development, ...developmentRepositories, ...(editRoots.scoped || [])
+        .filter(directory => path.parse(directory).root === path.parse(workspaces.development).root)],
+      workshop: [workspaces.workshop, ...(editRoots.scoped || [])
+        .filter(directory => path.parse(directory).root === path.parse(workspaces.workshop).root)],
+    })) {
+      for (const directory of new Set(directories)) {
+        try { verifyDirectory(directory); } catch { continue; }
+        const id = createHash("sha256").update(directory.toLowerCase()).digest("hex").slice(0, 32);
+        directDirectories.set(id, {
+          id, workspace, directory,
+          profiles: ["read-only", ...(fullAccess ? ["full-access"] : []),
+            ...Object.keys(editRoots).filter(profile => editRoots[profile].includes(directory) &&
+              (profile === workspace || profile === "scoped"))],
+        });
+      }
+    }
+  }
   startup("device-credential");
   const token = loadCredential({ onboard: process.argv.includes("--onboard"), register: process.argv.includes("--register") });
   startup("media-storage");
@@ -550,6 +577,8 @@ async function startWorker(draining = () => false) {
   await runWorker({
     send, token, efforts, profiles: ["read-only", ...Object.keys(editRoots), ...(fullAccess ? ["full-access"] : [])],
     signal: controller.signal, mediaStorage, mediaOutput,
+    directDirectories: [...directDirectories.values()],
+    directModels,
     relayVersion: createHash("sha256").update(readFileSync(fileURLToPath(import.meta.url))).digest("hex").slice(0, 12),
     supervised: process.connected === true && process.argv.includes("--supervised"),
     draining,
@@ -577,17 +606,23 @@ async function startWorker(draining = () => false) {
       const scoped = profile === "scoped";
       const strictReadOnly = ["assignment", "employee-conversation"].includes(job.workerRole);
       const workforceExecution = unrestricted && job.workforceFullAccess === true && workforceFullAccess;
+      const directDirectory = directDirectories.get(job.directoryId);
+      const supportedModel = job.directCodex && directModels?.length
+        ? directModels.some(option => option.id === job.model && option.efforts.includes(job.effort))
+        : job.model === model && efforts.includes(job.effort);
       if ((isolatedRoot && (job.isolatedReview !== true || job.workerRole !== "assignment" || job.codexThreadId ||
           job.mediaInputs?.length || job.outputMedia || job.artifactImport || job.studioActions)) ||
           (job.workforceFullAccess && !workforceExecution) ||
           (strictReadOnly && profile !== "read-only" && !workforceExecution) ||
           (job.workerRole === "employee-conversation" && !job.employeeContext) ||
           (correction && profile !== job.workspace && !scoped && !workforceExecution) ||
-          !Object.hasOwn(workspaces, job.workspace) || job.model !== model || !efforts.includes(job.effort) ||
+          !Object.hasOwn(workspaces, job.workspace) || !supportedModel ||
           (unrestricted ? !fullAccess : profile !== "read-only" && ((!scoped && profile !== job.workspace) || !Object.hasOwn(editRoots, profile))) ||
           (scoped && job.scopedRevision !== scopedRevision) ||
+          (job.directoryId && (!job.directCodex || directDirectory?.workspace !== job.workspace ||
+            !directDirectory.profiles.includes(profile))) ||
           typeof job.prompt !== "string" || job.prompt.length > PROMPT_LIMIT || !job.prompt.isWellFormed() ||
-          (job.codexThreadId && !sessions.allows(job.codexThreadId, job.workspace, profile, job.scopedRevision))) {
+          (job.codexThreadId && !sessions.allows(job.codexThreadId, job.workspace, profile, job.scopedRevision, job.directoryId))) {
         return { status: "failed", error: "Job is outside the worker allowlist." };
       }
       if (job.status === "cancelling" || job.eventCount > 0) {
@@ -622,8 +657,9 @@ async function startWorker(draining = () => false) {
         return { status: "completed", error: "" };
       }
       const roots = profile === "read-only" || unrestricted ? [] : editRoots[profile].map(verifyDirectory);
-      const root = scoped && job.workspace === "workshop" ? roots.at(-1) : roots[0];
-      const cwd = root || workspaces[job.workspace];
+      const selected = directDirectory && verifyDirectory(directDirectory.directory);
+      const root = roots.length ? (selected || (scoped && job.workspace === "workshop" ? roots.at(-1) : roots[0])) : undefined;
+      const cwd = selected || root || workspaces[job.workspace];
       let staged;
       let outbox;
       let publication = Promise.resolve();
@@ -672,7 +708,7 @@ async function startWorker(draining = () => false) {
           coordinateStudioMission: job.studioActions === true ? (query) =>
             send(`/jobs/${job._id}/studio-mission`, { ...query, instance }) : undefined,
           readStudioBriefing: job.studioActions === true ? () => send(`/jobs/${job._id}/studio-briefing`, { instance }) : undefined,
-          remember: (threadId) => sessions.remember(threadId, job.workspace, profile, job.scopedRevision),
+          remember: (threadId) => sessions.remember(threadId, job.workspace, profile, job.scopedRevision, job.directoryId),
         });
       } finally {
         await staged?.cleanup().catch(() => {});

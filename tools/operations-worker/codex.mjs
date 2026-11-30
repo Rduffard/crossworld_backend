@@ -246,6 +246,22 @@ export class AppServer extends EventEmitter {
     throw new Error(`${model} is unavailable for this Codex account.`);
   }
 
+  async directModels() {
+    const models = [];
+    let cursor;
+    do {
+      const page = await this.request("model/list", { cursor, limit: 100, includeHidden: false });
+      models.push(...page.data.map(entry => ({
+        id: entry.model,
+        name: entry.displayName || entry.model,
+        efforts: entry.supportedReasoningEfforts.map(option => option.reasoningEffort),
+        defaultEffort: entry.defaultReasoningEffort,
+      })));
+      cursor = page.nextCursor;
+    } while (cursor && models.length < 24);
+    return models.slice(0, 24);
+  }
+
   async enabledServers(cwd) {
     const { config } = await this.request("config/read", { includeLayers: false, cwd });
     return Object.entries(config.mcp_servers || {})
