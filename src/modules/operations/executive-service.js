@@ -259,20 +259,15 @@ function createExecutiveService({
     const job = current && await jobs().findOne({ _id: current.id, ownerId }, {
       projection: { status: 1, leaseUntil: 1, startedAt: 1, finishedAt: 1 },
     });
-    const [missionDecision, executionDecision, proposal] = await Promise.all([
-      records().findOne({ ownerId, status: "active", reason: "Waiting for owner approval.",
-        endsAt: { $gt: new Date(now) } }, { projection: { _id: 1 } }),
-      jobs().findOne({ ownerId, status: "running", "approval.state": "pending", "approval.expiresAt": { $gt: now },
-        $expr: { $ne: ["$approval.id", { $ifNull: ["$decision.id", null] }] } }, { projection: { _id: 1 } }),
-      service && proposals().findOne({ ownerId, sessionId: service.sessionId, state: "pending" }, { projection: { jobId: 1 } }),
-    ]);
-    const decisionJobId = executionDecision?._id || proposal?.jobId;
-    const decision = missionDecision ? {
-      kind: "mission", id: missionDecision._id,
-      url: "/operations?workspace=command&source=mission&record=" + encodeURIComponent(missionDecision._id),
-    } : decisionJobId ? {
+    const executionDecision = await jobs().findOne({
+      ownerId, status: "running", leaseUntil: { $gt: new Date(now) },
+      "approval.state": "pending", "approval.expiresAt": { $gt: now },
+      $expr: { $ne: ["$approval.id", { $ifNull: ["$decision.id", null] }] },
+    }, { projection: { _id: 1 }, sort: { "approval.expiresAt": 1, _id: 1 } });
+    const decisionJobId = executionDecision?._id;
+    const decision = decisionJobId ? {
       kind: "execution", id: decisionJobId,
-      url: "/operations?workspace=command&job=" + encodeURIComponent(decisionJobId),
+      url: "/operations?view=activity&job=" + encodeURIComponent(decisionJobId),
     } : null;
     const operations = host && await snapshot(ownerId, host, now);
     const grants = host && await actionableGrants({ ownerId, host, coordinator: current, now, records, jobs, workforce });
@@ -285,7 +280,7 @@ function createExecutiveService({
       activeRuns.length || running || (job?.status === "queued" && runnable) ? "Working" : "Standing By";
     const controlReason = !enabled ? "Executive dispatch is unavailable." : mode === "stop" ? "Stopped by owner." :
       settings?.executivePaused ? "Paused by owner." :
-      isPaused ? "Studio dispatch is paused or in maintenance." : decision ? "Operations requires an owner decision." :
+      isPaused ? "Studio dispatch is paused or in maintenance." : decision ? "An active execution needs a permission decision." :
         host && hold(host, now) ? "Waiting for subscription capacity." :
           service && !runnable ? "Waiting for the enrolled relay." : undefined;
     const jobId = state === "Awaiting Decision" ? decisionJobId :
@@ -316,7 +311,7 @@ function createExecutiveService({
         { sort: { candidateRetryAt: 1 }, projection: { candidateRetryAt: 1 } }),
     ]) : [];
     const activity = isPaused ? "paused" :
-      decision ? "awaiting-owner-approval" :
+      decision ? "execution-permission-required" :
       !host || !online(host, now) || !compatible(host) ? "relay-unavailable" :
       activeRuns.length ? "executing" :
       hold(host, now) ? "subscription-limit" :
@@ -331,7 +326,7 @@ function createExecutiveService({
       "awaiting-dispatch": "Authorized work is awaiting dispatch.",
       "awaiting-retry": "Waiting for the automatic candidate verification retry.",
       "orchestration-failure": "The latest First Mate activation failed. Open the execution for details.",
-      "awaiting-owner-approval": "Operations requires an owner decision.",
+      "execution-permission-required": "An active execution needs a permission decision.",
       blocked: missionJobs?.candidateBlock?.reason || operations?.missions.find(mission => mission.reason)?.reason ||
         (operations?.queued.length ? "Queued work requires a compatible relay configuration." : "A mission dependency is blocked."),
       "no-authorized-actionable-work": "No authorized actionable work remains on this relay.",

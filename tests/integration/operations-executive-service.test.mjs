@@ -54,11 +54,11 @@ test("First Mate coalesces wakes, restores its checkpoint and keeps owner decisi
   assert.equal(active.jobId, "direct-active");
   await collections.jobs().deleteOne({ _id: "direct-active" });
   await collections.proposals().insertOne({ ownerId: relay.ownerId, state: "pending", jobId: first._id, sessionId: first.sessionId });
-  assert.equal((await status()).state, "Awaiting Decision");
-  assert.equal((await status()).jobId, first._id);
+  assert.equal((await status()).ownerDecisionRequired, false);
+
   await collections.records().insertOne({ _id: "gate", ownerId: relay.ownerId, hostId: relay._id, status: "active",
     endsAt: new Date(now + 3600_000), reason: "Waiting for owner approval." });
-  assert.equal((await status()).state, "Awaiting Decision");
+  assert.equal((await status()).ownerDecisionRequired, false);
   await Promise.all([controller.signal(relay.ownerId), controller.signal(relay.ownerId)]);
   now += 119_999;
   await controller.reconcile(relay);
@@ -72,12 +72,19 @@ test("First Mate coalesces wakes, restores its checkpoint and keeps owner decisi
   await collections.jobs().insertOne({ _id: "unsupported", ownerId: relay.ownerId, hostId: relay._id,
     status: "queued", effort: "low", profile: "scoped" });
   const gated = await status();
-  assert.equal(gated.state, "Awaiting Decision");
-  assert.equal(gated.activity, "awaiting-owner-approval");
-  assert.equal(gated.ownerDecisionRequired, true);
-  assert.equal(gated.decision.id, "gate");
-  assert.match(gated.decision.url, /source=mission&record=gate$/);
-  assert.equal(gated.compatibleQueued, 1, "The independent review stays queued while the owner gate is visible");
+  assert.equal(gated.ownerDecisionRequired, false);
+  assert.equal(gated.decision, null);
+  assert.equal(gated.compatibleQueued, 1, "The independent review stays queued");
+  const permissionJob = { _id: "permission", ownerId: relay.ownerId, hostId: relay._id,
+    status: "running", leaseUntil: new Date(now + 60_000),
+    approval: { id: "permission-request", state: "pending", expiresAt: now + 30_000 } };
+  await collections.jobs().insertOne(permissionJob);
+  const permission = await status();
+  assert.equal(permission.activity, "execution-permission-required");
+  assert.equal(permission.decision.url, "/operations?view=activity&job=permission");
+  await collections.jobs().updateOne({ _id: permissionJob._id }, { $set: { leaseUntil: new Date(now) } });
+  assert.equal((await status()).ownerDecisionRequired, false);
+  await collections.jobs().deleteOne({ _id: permissionJob._id });
   await collections.jobs().deleteOne({ _id: "unsupported" });
   await collections.jobs().updateOne({ _id: second._id }, { $set: { status: "failed", finishedAt: new Date(now) } });
   now += 899_999;
