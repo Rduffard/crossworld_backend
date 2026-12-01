@@ -127,3 +127,11 @@ This project reflects a real-world transition from a single-app backend to a mul
 ## 📄 License
 
 MIT (or update as needed)
+
+## Squash work management
+
+Existing `/squash/projects` records determine membership and access. Each project's work is under `/squash/projects/:projectId/work`. The list contains workflow state, waiting prerequisite IDs, `readyToStart`, and progress for the project and each item. The item endpoint returns the full discussion and change history. Item edits include their last read `version` and receive HTTP 409 on a stale write. Attachments accept a single multipart `file` field up to 5 MiB and require project membership for download.
+
+Milestones, releases, epics, stories, tasks, subtasks and work bugs share a hierarchy. Sprints group work independently of the tree. Backlog is a workflow column. Prerequisites belong to the same project and can target leaf items or groups. Group progress aggregates descendant leaves. A prerequisite group is complete when its children and its own prerequisites are complete. Squash QA defects retain their existing endpoints and can be linked from work bugs.
+
+The work graph uses compare-and-swap writes to serialize validation across the project on standalone MongoDB. A project supports 1,000 work items and up to 10 MiB of graph and history metadata. File bytes are stored separately.

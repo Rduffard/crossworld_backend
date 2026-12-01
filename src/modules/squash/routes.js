@@ -5,6 +5,7 @@ const projectRoutes = require("./projects/routes");
 const commentRoutes = require("./comments/routes");
 
 router.use("/bugs", bugRoutes);
+router.use("/projects/:projectId/work", require("./work/routes"));
 router.use("/projects", projectRoutes);
 router.use("/comments", commentRoutes);
 
