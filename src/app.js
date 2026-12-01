@@ -6,7 +6,6 @@ const { errors } = require("celebrate");
 const { Server } = require("socket.io");
 
 const mainRouter = require("./routes/index");
-const operations = require("./modules/operations/routes");
 const errorHandler = require("./core/middleware/errorHandler");
 const { requestLogger, errorLogger } = require("./core/middleware/logger");
 const {
@@ -25,25 +24,10 @@ const io = new Server(server, {
   },
 });
 
-// DB
-connectDB().then(() => {
-  const reconcile = async () => {
-    try {
-      await operations.reconcileOperations();
-    } catch {
-      console.error("Operations supervisor reconciliation failed.");
-    } finally {
-      setTimeout(reconcile, operations.reconcileIntervalMs).unref();
-    }
-  };
-  void reconcile();
-});
+void connectDB();
 
 const corsMiddleware = cors({ origin: true, credentials: true });
 
-// Operations carries private prompts and device credentials. Keep it outside
-// the shared request and error loggers.
-app.use("/operations", corsMiddleware, operations);
 app.use(requestLogger);
 app.use(corsMiddleware);
 
