@@ -1,13 +1,14 @@
 const jwt = require("jsonwebtoken");
 
 const { JWT_SECRET } = require("../../../config/env");
+const session = require("../../auth/session");
 
 let communityNamespace = null;
 const activeUsers = new Map();
 
 const isValidRoomId = (value) => typeof value === "string" && /^[a-f0-9]{24}$/i.test(value);
 
-const getSocketUserId = (socket) => {
+const getSocketUserId = async (socket) => {
   const authToken =
     socket.handshake.auth?.token ||
     socket.handshake.headers?.authorization?.replace("Bearer ", "");
@@ -17,7 +18,10 @@ const getSocketUserId = (socket) => {
   }
 
   try {
-    return String(jwt.verify(authToken, JWT_SECRET)._id);
+    const claims = jwt.verify(authToken, JWT_SECRET, { algorithms: ["HS256"] });
+    if (claims.iss === "crossworld-session" &&
+      (claims.aud !== "api" || !await session.active(claims._id, claims.sid))) return null;
+    return String(claims._id);
   } catch {
     return null;
   }
@@ -37,8 +41,12 @@ const emitPresence = (userId, status) => {
 const registerCommunitySockets = (io) => {
   communityNamespace = io.of("/community");
 
+  communityNamespace.use(async (socket,next) => {
+    socket.data.userId = await getSocketUserId(socket);
+    next();
+  });
   communityNamespace.on("connection", (socket) => {
-    const userId = getSocketUserId(socket);
+    const { userId } = socket.data;
 
     if (userId) {
       const connectionCount = activeUsers.get(userId) || 0;

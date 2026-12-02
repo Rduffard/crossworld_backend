@@ -4,6 +4,7 @@ const jwt = require("jsonwebtoken");
 const User = require("../users/model");
 const { deriveDisplayName, sanitizeUser, sanitizeUserSettings } = require("../users/utils");
 const { JWT_SECRET } = require("../../config/env");
+const session = require("./session");
 
 const BadRequestError = require("../../core/errors/bad-request-error");
 const ConflictError = require("../../core/errors/conflict-error");
@@ -53,7 +54,13 @@ const login = (req, res, next) => {
   }
 
   return User.findUserByCredentials(email, password)
-    .then((user) => {
+    .then(async (user) => {
+      if (session.trustedRequest(req) && req.headers["x-crossworld-verify"] === "1") return res.send({ verified: true });
+      if (session.trustedRequest(req)) {
+        res.set("Cache-Control", "no-store");
+        const token = await session.create(req,res,user);
+        return res.send({ token, user: sanitizeUser(user), owner: session.owner(user._id) });
+      }
       const token = jwt.sign({ _id: user._id }, JWT_SECRET, {
         expiresIn: "7d",
       });
@@ -191,7 +198,10 @@ const updateCurrentUserPassword = (req, res, next) => {
         });
       })
     )
-    .then(() => res.send({ message: "Password updated successfully" }))
+    .then(async (user) => {
+      await session.revokeUser(user._id);
+      return res.send({ message: "Password updated successfully" });
+    })
     .catch((err) => {
       if (err.name === "ValidationError") {
         return next(new BadRequestError("Invalid data"));
