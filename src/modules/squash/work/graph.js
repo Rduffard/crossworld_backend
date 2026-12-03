@@ -1,4 +1,4 @@
-﻿const BadRequestError = require("../../../core/errors/bad-request-error");
+const BadRequestError = require("../../../core/errors/bad-request-error");
 
 const parents = {
   milestone: [],
@@ -19,7 +19,7 @@ function validateGraph(items, members) {
         (item.type === "subtask" && !parent)) {
       throw new BadRequestError("Choose a valid parent for this work type");
     }
-    if (item.sprintId && byId.get(item.sprintId)?.type !== "sprint") {
+    if (item.sprintId && (item.type === "sprint" || byId.get(item.sprintId)?.type !== "sprint")) {
       throw new BadRequestError("Sprint must belong to this project");
     }
     if (item.assigneeId && !members.has(item.assigneeId)) {
@@ -33,23 +33,19 @@ function validateGraph(items, members) {
     }
   }
 
-  // Completion can depend on explicit prerequisites and aggregated child work.
-  // Checking both together also catches a task waiting on its own parent.
-  const children = groupChildren(items);
+  const { dependencies } = completionGraph(items, byId);
   const visiting = new Set();
   const visited = new Set();
-  function visit(item) {
-    if (visited.has(item.id)) return;
-    if (visiting.has(item.id)) throw new BadRequestError("Circular prerequisites are not allowed");
-    visiting.add(item.id);
-    for (const id of item.prerequisiteIds) visit(byId.get(id));
-    for (const child of children.get(item.id) || []) visit(child);
-    visiting.delete(item.id);
-    visited.add(item.id);
+  function visit(id) {
+    if (visited.has(id)) return;
+    if (visiting.has(id)) throw new BadRequestError("Circular prerequisites are not allowed");
+    visiting.add(id);
+    for (const dependency of dependencies.get(id)) visit(dependency);
+    visiting.delete(id);
+    visited.add(id);
   }
-  for (const item of items) visit(item);
+  for (const item of items) visit(item.id);
 }
-
 function groupChildren(items) {
   const children = new Map();
   for (const item of items) {
@@ -59,52 +55,98 @@ function groupChildren(items) {
   return children;
 }
 
-function projectWork(items) {
+const planning = new Set(["milestone", "release", "epic", "sprint"]);
+
+function completionGraph(items, byId) {
   const children = groupChildren(items);
+  const members = new Map();
+  for (const item of items) {
+    if (item.type === "sprint" || !item.sprintId) continue;
+    if (!members.has(item.sprintId)) members.set(item.sprintId, []);
+    members.get(item.sprintId).push(item);
+  }
+  const scope = new Map();
+  const applicable = new Map();
+  const dependencies = new Map();
+  const sprintIds = new Map();
+  for (const item of items) {
+    const entries = item.type === "sprint" ? members.get(item.id) : children.get(item.id);
+    scope.set(item.id, entries || []);
+    const prerequisites = new Set();
+    const sprints = new Set();
+    for (let ancestor = item; ancestor; ancestor = byId.get(ancestor.parentId)) {
+      for (const id of ancestor.prerequisiteIds) prerequisites.add(id);
+      if (ancestor.sprintId) sprints.add(ancestor.sprintId);
+      for (const id of byId.get(ancestor.sprintId)?.prerequisiteIds || []) prerequisites.add(id);
+    }
+    sprintIds.set(item.id, [...sprints]);
+    applicable.set(item.id, [...prerequisites]);
+    dependencies.set(item.id, [...prerequisites, ...(entries || []).map(entry => entry.id)]);
+  }
+  return { scope, applicable, dependencies, sprintIds };
+}
+
+function projectWork(items) {
   const byId = new Map(items.map(item => [item.id, item]));
-  const progressById = new Map();
-  const completionById = new Map();
+  const { scope, applicable, sprintIds } = completionGraph(items, byId);
+  const completion = new Map();
+  const leaves = new Map();
+  const visiting = new Set();
 
   function complete(item) {
-    if (completionById.has(item.id)) return completionById.get(item.id);
-    const descendants = children.get(item.id) || [];
-    const done = (descendants.length ? descendants.every(complete) : item.status === "done") &&
-      item.prerequisiteIds.every(id => complete(byId.get(id)));
-    completionById.set(item.id, done);
+    if (!item || visiting.has(item.id)) return false;
+    if (completion.has(item.id)) return completion.get(item.id);
+    visiting.add(item.id);
+    const descendants = scope.get(item.id);
+    const applicableWork = descendants.filter(entry => units(entry).size);
+    const done = !item.revalidationIds?.length &&
+      applicable.get(item.id).every(id => complete(byId.get(id))) &&
+      (descendants.length ? applicableWork.length > 0 && applicableWork.every(complete)
+        : !planning.has(item.type) && item.status === "done");
+    visiting.delete(item.id);
+    completion.set(item.id, done);
     return done;
   }
 
-  function progress(item) {
-    if (progressById.has(item.id)) return progressById.get(item.id);
-    const descendants = children.get(item.id) || [];
-    const totals = descendants.length
-      ? descendants.map(progress).reduce((sum, leaf) => ({
-        done: sum.done + leaf.done,
-        total: sum.total + leaf.total,
-      }), { done: 0, total: 0 })
-      : { done: Number(complete(item)), total: 1 };
-    progressById.set(item.id, totals);
-    return totals;
+  function units(item) {
+    if (leaves.has(item.id)) return leaves.get(item.id);
+    const descendants = scope.get(item.id);
+    const result = descendants.length ? new Set(descendants.flatMap(entry => [...units(entry)]))
+      : new Set(planning.has(item.type) ? [] : [item]);
+    leaves.set(item.id, result);
+    return result;
+  }
+
+  function totals(entries) {
+    const verified = [...entries].filter(item => {
+      if (!complete(item)) return false;
+      for (let ancestor = item; ancestor; ancestor = byId.get(ancestor.parentId)) {
+        if (ancestor.revalidationIds?.length || byId.get(ancestor.sprintId)?.revalidationIds?.length) return false;
+      }
+      return true;
+    });
+    return { done: verified.length, total: entries.size };
   }
 
   const projected = items.map(({ activity, comments, ...item }) => {
-    const waitingOn = item.prerequisiteIds.filter(id => !complete(byId.get(id)));
+    const waitingOn = applicable.get(item.id).filter(id => !complete(byId.get(id)));
+    const revalidationIds = [...new Set([...(item.revalidationIds || []),
+      ...(item.status === "done" ? waitingOn : [])])];
     return {
       ...item,
-      progress: progress(item),
+      progress: totals(units(item)),
       complete: complete(item),
       waitingOn,
-      readyToStart: item.status === "ready" && waitingOn.length === 0,
+      revalidationIds,
+      sprintIds: sprintIds.get(item.id),
+      automaticCompletion: planning.has(item.type) || scope.get(item.id).length > 0,
+      readyToStart: item.status === "ready" && !waitingOn.length && !complete(item),
       commentCount: comments.length,
       activityCount: activity.length,
     };
   });
-  const totals = (children.get(null) || []).filter(item => item.type !== "sprint")
-    .map(progress).reduce((sum, entry) => ({
-      done: sum.done + entry.done,
-      total: sum.total + entry.total,
-    }), { done: 0, total: 0 });
-  return { items: projected, progress: totals };
+  const roots = items.filter(item => !item.parentId && item.type !== "sprint");
+  return { items: projected, progress: totals(new Set(roots.flatMap(item => [...units(item)]))) };
 }
 
 module.exports = { parents, validateGraph, projectWork };

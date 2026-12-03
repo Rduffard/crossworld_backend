@@ -1,4 +1,4 @@
-﻿const mongoose = require("mongoose");
+const mongoose = require("mongoose");
 
 // A single versioned graph per project lets standalone MongoDB enforce
 // dependency and hierarchy invariants across concurrent edits.
@@ -6,6 +6,7 @@ const graph = new mongoose.Schema({
   _id: mongoose.Schema.Types.ObjectId,
   revision: { type: Number, required: true },
   items: { type: [mongoose.Schema.Types.Mixed], required: true },
+  createOperations: { type: [mongoose.Schema.Types.Mixed], default: undefined },
 }, { versionKey: false });
 
 const attachment = new mongoose.Schema({

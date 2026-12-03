@@ -8,7 +8,10 @@ scp "$1/backend-runtime.tgz" .github/scripts/activate-runtime.sh "$target:$stage
 
 ssh "$target" bash "$stage/activate-runtime.sh" activate "$root" "$stage"
 health=https://api.crossworldcreative.com/healthz
-if [[ "$(curl -fsS --retry 3 --max-time 15 "$health")" == OK ]] &&
+headers=$(mktemp)
+trap 'rm -f -- "$headers"' EXIT
+if [[ "$(curl -fsS --retry 3 --max-time 15 -D "$headers" "$health")" == OK ]] &&
+  tr -d '\r' < "$headers" | grep -Fix "x-crossworld-revision: $GITHUB_SHA" &&
   ssh "$target" bash "$stage/activate-runtime.sh" finalize "$root" "$stage"; then
   exit 0
 fi

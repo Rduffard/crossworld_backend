@@ -1,4 +1,8 @@
-﻿import assert from "node:assert/strict";
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import test from "node:test";
 import { startHttp, stopHttp } from "../helpers/http.mjs";
@@ -7,7 +11,7 @@ import { startTestMongo } from "../support/mongo-fixture.mjs";
 const require = createRequire(import.meta.url);
 
 test("Squash work persists with membership, graph integrity, history and existing QA", async t => {
-  const { uri } = await startTestMongo(t);
+  const { uri, pid } = await startTestMongo(t);
   const mongoose = require("mongoose");
   const express = require("express");
   const jwt = require("jsonwebtoken");
@@ -28,11 +32,12 @@ test("Squash work persists with membership, graph integrity, history and existin
     ["owner", "member", "outsider"].map(name => ({ name, email: name + "@example.com", password: "test-password" })),
   );
   const auth = user => "Bearer " + jwt.sign({ _id: user._id }, JWT_SECRET);
-  async function request(path, { user = owner, method = "GET", body, status = 200, raw = false } = {}) {
+  async function request(path, { user = owner, method = "GET", body, status = 200, raw = false, headers = {} } = {}) {
     const multipart = body instanceof FormData;
     const response = await fetch("http://127.0.0.1:" + server.address().port + "/squash" + path, {
       method,
       headers: {
+        ...headers,
         ...(user ? { Authorization: auth(user) } : {}),
         ...(body && !multipart ? { "Content-Type": "application/json" } : {}),
       },
@@ -111,4 +116,107 @@ test("Squash work persists with membership, graph integrity, history and existin
   assert.equal(detail.comments[0].text, "Reviewed the board");
   assert.deepEqual(detail.activity.map(event => event.type), ["created", "commented"]);
   assert.equal((await request("/bugs?projectId=" + project._id))[0]._id, defect._id);
+
+  await t.test("B01 rejects Done while a prerequisite is incomplete", async () => {
+    const prerequisite = await add({ title: "Unfinished prerequisite" });
+    const dependent = await add({ title: "Blocked dependent", prerequisiteIds: [prerequisite.id] });
+    const rejected = await edit(dependent, { status: "done" }, { status: 409 });
+    assert.match(rejected.message, /Unfinished prerequisite/);
+    await add({ title: "Blocked initial Done", status: "done", prerequisiteIds: [prerequisite.id] }, { status: 409 });
+    assert.equal((await request(root + "/" + dependent.id)).status, "backlog");
+    const completed = await edit(prerequisite, { status: "done" });
+    const done = await edit(dependent, { status: "done" });
+    const downstream = await add({ title: "Downstream", status: "done", prerequisiteIds: [done.id] });
+    const reopened = await edit(completed, { status: "backlog" });
+    const detail = id => request(root + "/" + id);
+    const historical = await detail(done.id);
+    assert.equal(historical.status, "done");
+    assert.equal(historical.complete, false);
+    assert.deepEqual(historical.revalidationIds, [prerequisite.id]);
+    assert.deepEqual((await detail(downstream.id)).revalidationIds, [dependent.id]);
+    await edit(historical, { revalidate: true }, { status: 409 });
+    await edit(reopened, { status: "done" });
+    assert.equal((await detail(done.id)).complete, false);
+    await edit(historical, { revalidate: true });
+    const verified = await detail(done.id);
+    assert.equal(verified.complete, true);
+    assert.deepEqual(verified.activity.map(entry => entry.type), ["created", "updated", "revalidation_required", "revalidated"]);
+    assert.equal((await detail(downstream.id)).complete, false);
+    await edit(await detail(downstream.id), { revalidate: true });
+    assert.equal((await detail(downstream.id)).complete, true);
+  });
+
+  await t.test("B01 rolls up inherited prerequisites and deduplicates sprint work", async () => {
+    const gate = await add({ title: "Inherited gate" });
+    const iteration = await add({ title: "Sprint scope", type: "sprint" });
+    const container = await add({ title: "Release scope", type: "release", prerequisiteIds: [gate.id], sprintId: iteration.id });
+    const nested = await add({ title: "Nested story", type: "story", parentId: container.id });
+    const task = await add({ title: "Nested task", parentId: nested.id, sprintId: iteration.id });
+    const empty = await add({ title: "Empty planning", type: "epic", parentId: container.id });
+    await edit(task, { status: "done" }, { status: 409 });
+    await edit(gate, { status: "done" });
+    await edit(task, { status: "done" });
+    const detail = id => request(root + "/" + id);
+    assert.equal((await detail(empty.id)).complete, false);
+    assert.deepEqual((await detail(empty.id)).progress, { done: 0, total: 0 });
+    assert.equal((await detail(container.id)).complete, true);
+    assert.deepEqual((await detail(iteration.id)).progress, { done: 1, total: 1 });
+
+    const { Graph } = require("../../src/modules/squash/work/model");
+    const history = await add({ title: "Legacy Done with blocked dependency", prerequisiteIds: [peerA.id] });
+    await Graph.updateOne({ _id: project._id, "items.id": history.id }, { $set: { "items.$.status": "done" } });
+    const legacy = await detail(history.id);
+    assert.equal(legacy.status, "done");
+    assert.deepEqual(legacy.revalidationIds, [peerA.id]);
+    assert.equal(legacy.complete, false);
+    assert.equal(legacy.activity.length, 1);
+  });
+
+  await t.test("B02 concurrent replay creates only one ticket", async () => {
+    const operation = { headers: { "Idempotency-Key": randomUUID() } };
+    const payload = { title: "Retry the same operation" };
+    const [first, second] = await Promise.all([add(payload, operation), add(payload, operation)]);
+    assert.equal(first.id, second.id);
+    assert.equal((await request(root)).items.filter(item => item.title === payload.title).length, 1);
+    await stopHttp(server);
+    await mongoose.disconnect();
+    await mongoose.connect(uri);
+    server = await startHttp(app);
+    assert.equal((await add(payload, operation)).id, first.id);
+    await promisify(execFile)(process.execPath, [fileURLToPath(new URL("./restart-probe.mjs", import.meta.url))], {
+      timeout: 20000,
+      windowsHide: true,
+      env: { ...process.env, SQUASH_REPLAY_FIXTURE: JSON.stringify({
+        uri, pid, root, actorId: String(owner._id), key: operation.headers["Idempotency-Key"], payload, itemId: first.id,
+      }) },
+    });
+    await add({ title: "Conflicting payload" }, { ...operation, status: 409 });
+    assert.notEqual((await add(payload, { headers: { "Idempotency-Key": randomUUID() } })).id, first.id);
+    assert.notEqual((await add(payload, { ...operation, user: member })).id, first.id);
+    await add(payload, { ...operation, user: outsider, status: 404 });
+    const other = await request("/projects", { method: "POST", body: { name: "Isolation project" }, status: 201 });
+    const isolated = await request("/projects/" + other._id + "/work", {
+      ...operation, method: "POST", body: payload, status: 201,
+    });
+    assert.notEqual(isolated.id, first.id);
+
+    const failed = { headers: { "Idempotency-Key": randomUUID() } };
+    await add({ title: "Failed first", parentId: randomUUID() }, { ...failed, status: 400 });
+    assert.equal((await add({ title: "Retry after failed validation" }, failed)).title, "Retry after failed validation");
+
+    const { Graph } = require("../../src/modules/squash/work/model");
+    const graph = await Graph.findById(project._id).lean();
+    const saved = graph.createOperations.find(entry => entry.itemId === first.id);
+    assert.equal(saved.expiresAt - Date.parse(first.createdAt), 168 * 60 * 60 * 1000);
+    const realNow = Date.now;
+    try {
+      Date.now = () => saved.expiresAt - 1;
+      assert.equal((await add(payload, operation)).id, first.id);
+      Date.now = () => saved.expiresAt;
+      assert.notEqual((await add(payload, operation)).id, first.id);
+    } finally {
+      Date.now = realNow;
+    }
+    assert.equal((await request(root + "/" + first.id)).id, first.id);
+  });
 });

@@ -14,7 +14,7 @@ if (mode?.startsWith('--') && (!['--fast', '--full', '--mongo'].includes(mode) |
 const mongo = 'integration/mongo-transactions.test.mjs';
 const http = new Set([
   'http/character-combat-routes.test.mjs', 'http/combat-routes-and-resolution.test.mjs', 'http/shared-router-contracts.test.mjs',
-  'http/character-catalog-and-commands.test.mjs', mongo,
+  'http/character-catalog-and-commands.test.mjs', 'squash/work.test.mjs', mongo,
 ]);
 const fast = new Set([
   'characters/attribute-modifiers.test.mjs', 'equipment/catalog-and-loadout.test.mjs', 'equipment/weapon-properties.test.mjs',

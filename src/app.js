@@ -1,3 +1,5 @@
+const { readFileSync } = require("node:fs");
+const { join } = require("node:path");
 const http = require("http");
 const express = require("express");
 const cors = require("cors");
@@ -34,8 +36,17 @@ app.use(corsMiddleware);
 // body parsing
 app.use(express.json());
 
+const releaseFile = join(__dirname, "release-revision.txt");
+let releaseRevision;
+try {
+  releaseRevision = readFileSync(releaseFile, "utf8").trim();
+} catch (error) {
+  if (error.code !== "ENOENT") throw error;
+}
+
 // routes
 app.get("/healthz", (_req, res) => {
+  if (releaseRevision) res.set("X-Crossworld-Revision", releaseRevision);
   res.sendStatus(mongoose.connection.readyState === 1 ? 200 : 503);
 });
 
