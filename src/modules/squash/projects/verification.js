@@ -1,6 +1,7 @@
 const { Joi } = require("celebrate");
 const { Graph } = require("../work/model");
-const { access } = require("../access");
+const { access, permit } = require("../access");
+const acceptanceTransaction = require("../work/transaction");
 const BadRequestError = require("../../../core/errors/bad-request-error");
 const ConflictError = require("../../../core/errors/conflict-error");
 
@@ -21,32 +22,28 @@ async function getPolicy(req, res) {
 }
 
 async function setPolicy(req, res) {
-  const { project } = await access(req.params.projectId, req.user._id, "administer");
+  const { project } = await access(req.params.projectId, req.user._id, "editProject");
   const { value, error } = dimensions.validate(req.body);
   if (error) throw new BadRequestError(error.message);
   const { revision, ...selection } = value;
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const graph = await Graph.findById(project._id, "revision policy").lean();
+  const saved = await acceptanceTransaction({ project, user: req.user }, async (session, fresh, role) => {
+    permit(role, "editProject");
+    const graph = await Graph.findById(fresh._id, "policy").session(session).lean();
     const previous = graph?.policy || legacy;
     if (previous.verification === selection.verification && previous.acceptance === selection.acceptance &&
-        previous.revision > 0) return res.send(previous);
+        previous.revision > 0) return previous;
     if (previous.revision !== revision) throw new ConflictError("Policy changed. Refresh project settings.");
     const policy = { ...selection, revision: revision + 1 };
     const entry = { actorId: String(req.user._id), at: new Date(), previous, policy };
     if (graph) {
-      const result = await Graph.updateOne({ _id: project._id, revision: graph.revision },
-        { $set: { policy }, $push: { policyHistory: entry }, $inc: { revision: 1 } });
-      if (result.modifiedCount) return res.send(policy);
+      await Graph.updateOne({ _id: fresh._id },
+        { $set: { policy }, $push: { policyHistory: entry }, $inc: { revision: 1 } }, { session });
     } else {
-      try {
-        await Graph.create({ _id: project._id, revision: 1, items: [], policy, policyHistory: [entry] });
-        return res.send(policy);
-      } catch (failure) {
-        if (failure.code !== 11000) throw failure;
-      }
+      await Graph.create([{ _id: fresh._id, revision: 1, items: [], policy, policyHistory: [entry] }], { session });
     }
-  }
-  throw new ConflictError("Project work changed. Retry saving the policy.");
+    return policy;
+  });
+  res.send(saved);
 }
 
 module.exports = { getPolicy, setPolicy, legacy };

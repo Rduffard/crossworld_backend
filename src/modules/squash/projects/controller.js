@@ -18,14 +18,18 @@ async function getProjectById(req, res) {
 }
 
 async function updateProject(req, res) {
-  await access(req.params.projectId, req.user._id, "administer");
+  await access(req.params.projectId, req.user._id, "editProject");
   const { repoFullName, ...metadata } = req.body;
   const changes = { $set: metadata };
   if (repoFullName === "" || repoFullName === null) changes.$unset = { repoFullName: 1 };
   else if (repoFullName !== undefined) changes.$set.repoFullName = repoFullName;
   const updated = await Project.findOneAndUpdate(
-    { _id: req.params.projectId, owner: req.user._id }, changes, { new: true, runValidators: true },
+    { _id: req.params.projectId, owner: req.user._id, archivedAt: null }, changes, { new: true, runValidators: true },
   ).select("-accessHistory").lean();
+  if (!updated) {
+    await access(req.params.projectId, req.user._id, "editProject");
+    return res.sendStatus(409);
+  }
   res.send(expose(updated, req.user._id));
 }
 

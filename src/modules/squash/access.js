@@ -1,4 +1,5 @@
 const Project = require("./projects/model");
+const ConflictError = require("../../core/errors/conflict-error");
 const BadRequestError = require("../../core/errors/bad-request-error");
 const NotFoundError = require("../../core/errors/not-found-error");
 const ForbiddenError = require("../../core/errors/forbidden-error");
@@ -7,6 +8,7 @@ const memberRoles = ["worker", "qa", "viewer"];
 const actions = {
   read: ["owner", ...memberRoles],
   administer: ["owner"],
+  editProject: ["owner"],
   createWork: ["owner", "worker"],
   editWork: ["owner", "worker"],
   comment: ["owner", "worker", "qa"],
@@ -40,6 +42,9 @@ async function access(projectId, actor, action = "read", unavailable = "Project 
   const role = project && roleFor(project, actor);
   if (!role) throw new NotFoundError(unavailable);
   permit(role, action);
+  if (project.archivedAt && ["editProject", "createDefect", "comment", "evidence", "createWork", "editWork", "reviewDefect"].includes(action)) {
+    throw new ConflictError("Restore this project before making changes.");
+  }
   return { project, role };
 }
 
@@ -47,7 +52,7 @@ function expose(project, actor) {
   const role = roleFor(project, actor);
   const { _id, name, description, repoFullName, owner, members, createdAt, updatedAt, publicSummary } = project;
   return { _id, name, description, repoFullName, owner, members, createdAt, updatedAt,
-    role, visibility: project.visibility || "private", publicSummary: publicSummary || "" };
+    role, archivedAt: project.archivedAt || null, visibility: project.visibility || "private", publicSummary: publicSummary || "" };
 }
 
 module.exports = { access, permit, roleFor, projectFilter, expose, memberRoles };

@@ -1,5 +1,6 @@
 const Project = require("../projects/model");
 const { roleFor } = require("../access");
+const ConflictError = require("../../../core/errors/conflict-error");
 const NotFoundError = require("../../../core/errors/not-found-error");
 
 async function acceptanceTransaction(req, callback) {
@@ -11,6 +12,7 @@ async function acceptanceTransaction(req, callback) {
     ).lean();
     const role = project && roleFor(project, req.user._id);
     if (!role) throw new NotFoundError("Project not found");
+    if (project.archivedAt) throw new ConflictError("Restore this project before making changes.");
     return callback(session, project, role);
   });
 }

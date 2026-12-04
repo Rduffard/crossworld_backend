@@ -15,17 +15,17 @@ function validateGraph(items) {
   const byId = new Map(items.map(item => [item.id, item]));
   for (const item of items) {
     const parent = byId.get(item.parentId);
-    if ((item.parentId && !parents[item.type].includes(parent?.type)) ||
+    if ((item.parentId && (parent?.archivedAt || !parents[item.type]?.includes(parent?.type))) ||
         (item.type === "subtask" && !parent)) {
       throw new BadRequestError("Choose a valid parent for this work type");
     }
-    if (item.sprintId && (item.type === "sprint" || byId.get(item.sprintId)?.type !== "sprint")) {
+    if (item.sprintId && (item.type === "sprint" || (byId.get(item.sprintId)?.type !== "sprint" || byId.get(item.sprintId)?.archivedAt))) {
       throw new BadRequestError("Sprint must belong to this project");
     }
     if (item.startDate && item.dueDate && item.startDate > item.dueDate) {
       throw new BadRequestError("Due date must be on or after the start date");
     }
-    if (item.prerequisiteIds.some(id => !byId.has(id))) {
+    if (item.prerequisiteIds.some(id => !byId.has(id) || byId.get(id).archivedAt || byId.get(id).removedAt)) {
       throw new BadRequestError("Prerequisites must belong to this project");
     }
   }
@@ -46,6 +46,7 @@ function validateGraph(items) {
 function groupChildren(items) {
   const children = new Map();
   for (const item of items) {
+    if (item.archivedAt || item.removedAt) continue;
     if (!children.has(item.parentId)) children.set(item.parentId, []);
     children.get(item.parentId).push(item);
   }
@@ -58,7 +59,7 @@ function completionGraph(items, byId) {
   const children = groupChildren(items);
   const members = new Map();
   for (const item of items) {
-    if (item.type === "sprint" || !item.sprintId) continue;
+    if (item.archivedAt || item.removedAt || item.type === "sprint" || !item.sprintId) continue;
     if (!members.has(item.sprintId)) members.set(item.sprintId, []);
     members.get(item.sprintId).push(item);
   }
@@ -90,10 +91,11 @@ function projectWork(items, policy) {
   const leaves = new Map();
   const visiting = new Set();
   const ownRequirements = item => Boolean(policy?.revision && item.workflow?.kind !== "feature" && (item.criteria?.length || item.qaBugId));
-  const ownUnit = item => ownRequirements(item) || (!scope.get(item.id).length && !planning.has(item.type));
+  const ownUnit = item => !item.archivedAt && !item.removedAt &&
+    (ownRequirements(item) || (!scope.get(item.id).length && !planning.has(item.type)));
 
   function complete(item) {
-    if (!item || visiting.has(item.id)) return false;
+    if (!item || item.archivedAt || item.removedAt || visiting.has(item.id)) return false;
     if (completion.has(item.id)) return completion.get(item.id);
     visiting.add(item.id);
     const descendants = scope.get(item.id);
@@ -110,7 +112,7 @@ function projectWork(items, policy) {
   function units(item) {
     if (leaves.has(item.id)) return leaves.get(item.id);
     const descendants = scope.get(item.id);
-    const result = item.workflow?.kind === "feature" ? new Set([item])
+    const result = item.workflow?.kind === "feature" && !item.archivedAt ? new Set([item])
       : new Set(descendants.flatMap(entry => [...units(entry)]));
     if (ownUnit(item)) result.add(item);
     leaves.set(item.id, result);
@@ -145,7 +147,7 @@ function projectWork(items, policy) {
       revalidationIds,
       sprintIds: sprintIds.get(item.id),
       automaticCompletion: !ownUnit(byId.get(item.id)),
-      readyToStart: item.status === "ready" && !waitingOn.length && !complete(item),
+      readyToStart: !item.archivedAt && !item.removedAt && item.status === "ready" && !waitingOn.length && !complete(item),
       commentCount: comments.length,
       activityCount: activity.length,
     };

@@ -14,14 +14,14 @@ function parse(schema, body) {
 
 async function change(req, projectId, apply) {
   for (let attempt = 0; attempt < 5; attempt += 1) {
-    const { project } = await access(projectId, req.user._id, "administer");
+    const { project } = await access(projectId, req.user._id, "editProject");
     const result = apply(project);
     if (!result.update) return result.response;
     const current = project.accessRevision || 0;
     const revision = current ? { accessRevision: current }
       : { $or: [{ accessRevision: 0 }, { accessRevision: { $exists: false } }] };
     const updated = await Project.findOneAndUpdate(
-      { _id: projectId, owner: req.user._id, ...revision },
+      { _id: projectId, owner: req.user._id, archivedAt: null, ...revision },
       { ...result.update, $inc: { accessRevision: 1 }, $push: { accessHistory: {
         actor: req.user._id, at: new Date(), ...result.event,
       } } }, { new: true, runValidators: true },
@@ -102,7 +102,7 @@ async function visibility(req, res) {
 }
 
 async function publicProject(req, res) {
-  const project = await Project.findOne({ _id: req.params.projectId, visibility: "public" }, "name publicSummary").lean();
+  const project = await Project.findOne({ _id: req.params.projectId, visibility: "public", archivedAt: null }, "name publicSummary").lean();
   if (!project) throw new NotFoundError("Project not found");
   res.set("Cache-Control", "no-store");
   res.send({ id: String(project._id), name: project.name, summary: project.publicSummary || "" });

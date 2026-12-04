@@ -38,6 +38,7 @@ function engineeringActors(items, qa) {
 
 function eligibility(item, projected, items, project, policy, actorId, now) {
   const kind = item.workflow?.kind || "standalone";
+  if (project.archivedAt || item.archivedAt || item.removedAt) return "Restore the project or work item before claiming it.";
   if (kind === "feature" || projected.automaticCompletion) return "This item does not have an executable assignment.";
   if (item.assigneeId !== actorId || !allowedAssignment(project, actorId, kind, policy)) {
     return "This assignment requires an eligible assignee with current project access.";
@@ -191,7 +192,7 @@ function registerWorkflow(router, { parse, mutate, acceptanceTransaction, event,
       }
       const template = Object.hasOwn(workflowTemplates, input.template) && workflowTemplates[input.template];
       if (!template || !policy.revision) throw new ConflictError("Choose a saved workflow template.");
-      if (feature.version !== input.version || feature.workflow || feature.status === "done" || feature.qaBugId ||
+      if (feature.archivedAt || feature.version !== input.version || feature.workflow || feature.status === "done" || feature.qaBugId ||
           !["story", "task", "bug"].includes(feature.type) || items.some(item => item.parentId === feature.id)) {
         throw new ConflictError("Apply a template to an unchanged open story, task or bug with no children or linked QA defect.");
       }

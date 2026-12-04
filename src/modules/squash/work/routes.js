@@ -18,6 +18,7 @@ const Bug = require("../bugs/model");
 const User = require("../../users/model");
 const { Graph, Attachment } = require("./model");
 const { parents, validateGraph, projectWork } = require("./graph");
+const { ensureActive, registerLifecycle } = require("./lifecycle");
 const { registerWorkflow, engineeringActors, requireClaim, reportFailure, setDefectState, featuresDefect,
   allowedAssignment, eligibility } = require("./workflow");
 
@@ -81,6 +82,7 @@ function parse(schema, input) {
 router.use(auth, async (req, res, next) => {
   const id = parse(objectId, req.params.projectId);
   const { project, role } = await access(id, req.user._id);
+  if (project.archivedAt && !["GET", "HEAD"].includes(req.method)) throw new ConflictError("Restore this project before making changes.");
   req.project = project;
   req.projectRole = role;
   res.set("Cache-Control", "no-store");
@@ -97,7 +99,7 @@ function validateAssignment(project, id) {
 
 function findItem(items, id) {
   const item = items.find(entry => entry.id === id);
-  if (!item) throw new NotFoundError("Work item not found");
+  if (!item || item.removedAt) throw new NotFoundError("Work item not found");
   return item;
 }
 
@@ -140,8 +142,12 @@ async function mutate(req, apply, validate, session, reconcile = false) {
   const project = req.project;
   for (let attempt = 0; attempt < 5; attempt += 1) {
     const previous = await Graph.findById(project._id).session(session || null).lean();
+    if (!session) {
+      const fresh = await access(req.project._id, req.user._id);
+      if (fresh.project.archivedAt) throw new ConflictError("Restore this project before making changes.");
+    }
     const policy = previous?.policy || legacy;
-    if (reconcile && policy.revision && !session) throw needsPolicyTransaction;
+    if (reconcile && (policy.revision || !previous) && !session) throw needsPolicyTransaction;
     const items = previous?.items || [];
     const previousProjection = projectWork(items, policy).items;
     const now = Date.now();
@@ -204,6 +210,7 @@ function event(req, type, details = {}) {
 }
 
 registerWorkflow(router, { parse, mutate, acceptanceTransaction, event, itemId, findItem, permit });
+registerLifecycle(router, { parse, mutate, acceptanceTransaction, event, itemId, findItem, permit });
 
 router.get("/", async (req, res) => {
   const graph = await Graph.findById(req.project._id).lean();
@@ -213,8 +220,9 @@ router.get("/", async (req, res) => {
   res.set("ETag", etag);
   if (req.fresh) return res.sendStatus(304);
   const people = await User.find({ _id: { $in: [...memberIds(req.project)] } }, "name").lean();
+  const projected = projectWork(graph?.items || [], graph?.policy);
   res.send({
-    ...projectWork(graph?.items || [], graph?.policy),
+    ...projected, items: projected.items.filter(item => !item.removedAt),
     actorId,
     policy: graph?.policy || legacy,
     revision: graph?.revision || 0,
@@ -296,7 +304,7 @@ router.patch("/:id", async (req, res) => {
   }).min(2), req.body);
   let completing;
   const result = await editGraph(req, "editWork", async (items, { policy }) => {
-    const item = findItem(items, req.params.id);
+    const item = ensureActive(findItem(items, req.params.id));
     if (req.projectRole === "worker") {
       const planningFields = ["type", "assigneeId", "parentId", "sprintId", "qaBugId", "prerequisiteIds", "startDate", "dueDate"];
       if (item.assigneeId !== String(req.user._id) ||
@@ -389,7 +397,7 @@ async function acceptEligible(req, items, policy, project, session) {
     let changed = false;
     const projection = projectWork(items, policy).items;
     for (const [index, item] of items.entries()) {
-      if (item.status !== "review" || acceptanceProblem(item, projection[index], policy, project)) continue;
+      if (item.archivedAt || item.status !== "review" || acceptanceProblem(item, projection[index], policy, project)) continue;
       if (await defectBlocker(project, item, session)) continue;
       acceptItem(req, item, policy, "automatic", currentVerification(item, policy, project));
       changed = true;
@@ -406,7 +414,7 @@ router.post("/:id/verification", async (req, res) => {
   const result = await acceptanceTransaction(req, (session, project, role) => {
     permit(role, "evidence");
     return mutate(req, async (items, { policy, now }) => {
-      const item = findItem(items, req.params.id);
+      const item = ensureActive(findItem(items, req.params.id));
       const existing = item.activity.find(entry => entry.type === "verification_recorded" &&
         entry.actorId === actorId && entry.operationId === input.operationId);
       if (existing) {
@@ -438,7 +446,7 @@ router.post("/:id/verification", async (req, res) => {
       const linked = item.qaBugId && await Bug.findOne({
         _id: item.qaBugId, projectId: project._id,
       }, "assignee quality.history").session(session).lean();
-      const independent = (qaAssignment ? ["owner", "qa"].includes(role) && !sameEngineeringActor
+      const independent = (qaAssignment ? allowedAssignment(project, actorId, "qa", policy) && !sameEngineeringActor
         : reviewers(project, item).includes(actorId)) && !defectImplementers(linked).has(actorId);
       const self = policy.verification === "self_permitted" &&
         (qaAssignment || role === "owner" || (role === "worker" && item.assigneeId === actorId));
@@ -491,7 +499,7 @@ router.post("/:id/acceptance", async (req, res) => {
   const result = await acceptanceTransaction(req, (session, project, role) => {
     permit(role, "administer");
     return mutate(req, async (items, { policy }) => {
-      const item = findItem(items, req.params.id);
+      const item = ensureActive(findItem(items, req.params.id));
       const accepted = item.activity.at(-1);
       if (item.status === "done" && accepted?.type === "accepted" &&
           accepted.method === "owner" && item.version === version + 1) return { unchangedTicket: item };
@@ -515,7 +523,7 @@ router.post("/:id/comments", async (req, res) => {
   const id = randomUUID();
   const entry = event(req, "commented");
   const result = await mutate(req, items => {
-    const item = findItem(items, req.params.id);
+    const item = ensureActive(findItem(items, req.params.id));
     const record = { id, text, authorId: entry.actorId, createdAt: entry.at };
     item.comments.push(record);
     item.activity.push({ ...entry, commentId: id });
@@ -532,7 +540,7 @@ router.post("/:id/attachments", (req, res, next) => {
   if (!req.file) throw new BadRequestError("Choose a file");
   const id = randomUUID();
   const graph = await Graph.findById(req.project._id).lean();
-  findItem(graph?.items || [], req.params.id);
+  ensureActive(findItem(graph?.items || [], req.params.id));
   const entry = event(req, "attached");
   const record = {
     id, name: req.file.originalname.slice(0, 200), size: req.file.size,
@@ -543,7 +551,7 @@ router.post("/:id/attachments", (req, res, next) => {
   });
   try {
     await mutate(req, items => {
-      const item = findItem(items, req.params.id);
+      const item = ensureActive(findItem(items, req.params.id));
       item.attachments.push(record);
       item.activity.push({ ...entry, attachmentId: id });
       item.updatedAt = entry.at;

@@ -39,6 +39,7 @@ const projectSchema = new mongoose.Schema(
       required: true,
     },
 
+    archivedAt: Date,
     visibility: { type: String, enum: ["private", "public"], default: "private" },
     publicSummary: { type: String, maxlength: 1000, default: "" },
     memberRoles: { type: mongoose.Schema.Types.Mixed, default: undefined },

@@ -40,7 +40,7 @@ function currentVerification(item, policy, project) {
   if (record?.type !== "verification_recorded" || record.policy.revision !== policy.revision) return null;
   const role = roleFor(project, record.actorId);
   if (record.method === "independent_qa" && (item.workflow?.kind === "qa"
-    ? !["owner", "qa"].includes(role) || item.assigneeId !== record.actorId
+    ? !["owner", "qa", ...(policy.verification === "self_permitted" ? ["worker"] : [])].includes(role) || item.assigneeId !== record.actorId
     : !reviewers(project, item).includes(record.actorId))) return null;
   if (record.method === "self_verification" && !["owner", "worker", ...(item.workflow?.kind === "qa" ? ["qa"] : [])].includes(role)) return null;
   return record;

@@ -150,3 +150,27 @@ authorized reviewer is required under independent QA. Same-account QA uses
 the self-verification method. Feature and release completion is recalculated
 from assignments and prerequisites. Bug quality changes for workflow-managed
 defects are made through the linked assignments.
+
+## Archived work and projects
+
+Project owners can archive and restore projects from Project Settings. A project
+keeps its tickets, membership and evidence while archived, and authorized members
+can read it. Public projections and mutation actions are unavailable until restore.
+Permanent deletion requires an archived, private, empty project with no work,
+associations, evidence, policy or member history and exact name confirmation.
+
+A ticket's stable link includes its project and ticket UUID. Only an owner can
+archive or restore a ticket. Archive is reversible and keeps comments, evidence,
+identity and history. An archived ticket is excluded from active rollups and
+remains accessible by link or the Show archived filter. Resolve child, inbound
+prerequisite, sprint membership and QA links first. Workflow assignments are
+managed together through their feature and project. Permanent deletion applies
+to archived, unused draft tickets with no evidence, meaningful activity or
+prerequisites. Deletion removes ticket content and reserves the old ID and number
+so links cannot resolve to another ticket.
+
+Cloning copies type, title, description, priority, labels, estimate and acceptance
+criteria text to a fresh Backlog item. Uncheck every criterion. Keep the parent
+only when the clone is a subtask, because subtasks require a parent. Assignment,
+dates, sprint, prerequisites, QA links, workflow metadata, comments, attachments
+and verification history stay associated with their original ticket.

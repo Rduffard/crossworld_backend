@@ -18,6 +18,10 @@ const { getPolicy, setPolicy } = require("./verification");
 router.get("/:projectId/verification-policy", auth, getPolicy);
 router.patch("/:projectId/verification-policy", auth, setPolicy);
 
+const { updateArchive, deleteArchivedProject } = require("./lifecycle");
+router.patch("/:projectId/archive", auth, updateArchive);
+router.delete("/:projectId", auth, deleteArchivedProject);
+
 const membership = require("./membership");
 router.get("/:projectId/public", validateProjectIdParam, membership.publicProject);
 router.get("/:projectId/members", auth, membership.listMembers);

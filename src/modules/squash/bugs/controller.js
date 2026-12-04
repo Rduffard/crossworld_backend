@@ -1,7 +1,8 @@
 const Bug = require("./model");
 const User = require("../../users/model");
 const Project = require("../projects/model");
-const { access, projectFilter, roleFor } = require("../access");
+const { access, permit, projectFilter, roleFor } = require("../access");
+const acceptanceTransaction = require("../work/transaction");
 const BadRequestError = require("../../../core/errors/bad-request-error");
 
 async function validateDefectAssignee(project, assignee) {
@@ -32,10 +33,14 @@ async function getBugs(req, res) {
 async function createBug(req, res) {
   const { title, description = "", status, priority, projectId, assignee = null } = req.body;
   const { project } = await access(projectId, req.user._id, "createDefect");
-  const assignedUser = await validateDefectAssignee(project, assignee);
   if (status && status !== "open") throw new BadRequestError("Create defects in Open and use the quality workflow to transition them.");
-  const bug = await Bug.create({ title, description, status: "open", priority, projectId, reporter: req.user._id, assignee });
-  res.status(201).send({ ...bug.toObject(), assigneeName: assignedUser?.name || null });
+  const result = await acceptanceTransaction({ project, user: req.user }, async (session, fresh, role) => {
+    permit(role, "createDefect");
+    const assignedUser = await validateDefectAssignee(fresh, assignee);
+    const [bug] = await Bug.create([{ title, description, status: "open", priority, projectId, reporter: req.user._id, assignee }], { session });
+    return { ...bug.toObject(), assigneeName: assignedUser?.name || null };
+  });
+  res.status(201).send(result);
 }
 
 module.exports = { getBugs, createBug, validateDefectAssignee };

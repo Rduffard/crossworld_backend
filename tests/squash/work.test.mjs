@@ -400,4 +400,58 @@ test("Squash work persists with membership, graph integrity, history and existin
 
   });
 
+  await t.test("Lifecycle actions preserve evidence, links, and ticket identity", async () => {
+    const project = await request("/projects", { method: "POST", body: { name: "Lifecycle fixture" }, status: 201 });
+    const base = "/projects/" + project._id;
+    const work = base + "/work";
+    const create = body => request(work, { method: "POST", body, status: 201 });
+    const archive = (item, archived, options) => request(work + "/" + item.id + "/archive", {
+      method: "PATCH", body: { version: item.version, archived }, ...options,
+    });
+    await request(base + "/members", { method: "POST", body: { email: member.email, role: "worker" } });
+    const parent = await create({ title: "Parent", type: "story" });
+    const source = await create({
+      title: "Source", parentId: parent.id, description: "Copy this requirement",
+      assigneeId: String(member._id), criteria: [{ text: "Check this", done: true }],
+    });
+    await archive(source, true, { user: member, status: 403 });
+    await archive(source, true, { user: outsider, status: 404 });
+    await archive(parent, true, { status: 409 });
+    const cloneOperation = { operationId: randomUUID() };
+    const clone = () => request(work + "/" + source.id + "/clone", { method: "POST", body: cloneOperation, status: 201 });
+    const copied = await clone();
+    assert.equal((await clone()).id, copied.id);
+    assert.deepEqual(copied.criteria, [{ text: "Check this", done: false }]);
+    assert.equal(copied.parentId, null);
+    assert.equal(copied.assigneeId, null);
+    const form = new FormData();
+    form.append("file", new Blob(["evidence"]), "evidence.txt");
+    const attachment = await request(work + "/" + source.id + "/attachments", { method: "POST", body: form, status: 201 });
+    const archived = await archive(source, true);
+    assert.ok(archived.archivedAt);
+    assert.equal(await (await request(work + "/" + source.id + "/attachments/" + attachment.id, { raw: true })).text(), "evidence");
+    await request(work + "/" + source.id + "/comments", { method: "POST", body: { text: "Forbidden while archived" }, status: 409 });
+    await request(work + "/" + source.id, { method: "DELETE", body: { version: archived.version, confirmNumber: source.number }, status: 409 });
+    assert.equal((await archive(archived, false)).archivedAt, null);
+    const draft = await create({ title: "Disposable draft" });
+    const inactive = await archive(draft, true);
+    await request(work + "/" + draft.id, {
+      method: "DELETE", body: { version: inactive.version, confirmNumber: draft.number }, status: 204, raw: true,
+    });
+    await request(work + "/" + draft.id, { status: 404 });
+    assert.ok((await create({ title: "Next item" })).number > draft.number);
+    await request(base + "/archive", { method: "PATCH", body: { archived: true } });
+    await request(work, { user: member });
+    await request(work, { method: "POST", body: { title: "Blocked write" }, status: 409 });
+    await request("/bugs", { method: "POST", body: { projectId: project._id, title: "Blocked defect" }, status: 409 });
+    await request(base, { method: "DELETE", body: { confirmName: project.name }, status: 409 });
+    await request(base + "/archive", { method: "PATCH", body: { archived: false } });
+    await create({ title: "Restored project write" });
+
+    const empty = await request("/projects", { method: "POST", body: { name: "Empty draft" }, status: 201 });
+    await request("/projects/" + empty._id + "/archive", { method: "PATCH", body: { archived: true } });
+    await request("/projects/" + empty._id, { method: "DELETE", body: { confirmName: empty.name }, status: 204, raw: true });
+    await request("/projects/" + empty._id, { status: 404 });
+  });
+
 });
