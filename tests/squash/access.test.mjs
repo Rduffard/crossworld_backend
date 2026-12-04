@@ -120,7 +120,11 @@ test("Squash role isolation, publication, revocation and independent QA", async 
   const defectData = { title: "Private correction", projectId: project._id, assignee: users[0]._id };
   await call(bugs, { token: worker, method: "POST", body: defectData, status: 403 });
   await call(bugs, { token: reviewer, method: "POST", body: { ...defectData, status: "resolved" }, status: 400 });
+  for (const assignee of [users[2]._id, users[3]._id, "000000000000000000000001"]) {
+    await call(bugs, { token: reviewer, method: "POST", body: { ...defectData, assignee }, status: 400 });
+  }
   const defect = await json(bugs, { token: reviewer, method: "POST", body: defectData, status: 201 });
+  assert.equal(defect.assigneeName, users[0].name);
   await json(work + "/" + item.id, { token: owner, method: "PATCH",
     body: { version: workUpdate.version, type: "bug", qaBugId: defect._id } });
   assert.deepEqual(await json(bugs, { token: outsider }), []);
@@ -130,6 +134,8 @@ test("Squash role isolation, publication, revocation and independent QA", async 
   const hidden = await json(quality, { token: outsider, status: 404 });
   assert.deepEqual(hidden, await json(bugs + "/ffffffffffffffffffffffff/quality", { token: outsider, status: 404 }));
   await call(quality, { token: viewer, status: 403 });
+  await call(quality, { token: reviewer, method: "PATCH", status: 400,
+    body: { state: "triage", priority: "medium", severity: "major", revision: 0, assignee: users[2]._id } });
   const transition = (state, revision, token = owner, status = 200) => json(quality, { token, method: "PATCH",
     body: { state, priority: "medium", severity: "major", revision, reason: "Fixture verification" }, status });
   for (const [revision, state] of ["accepted", "assigned", "correction", "retest"].entries()) {

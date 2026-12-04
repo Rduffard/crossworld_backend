@@ -19,6 +19,7 @@ router.patch("/:bugId/quality", auth, celebrate({
     severity: Joi.string().valid("minor", "moderate", "major", "critical").required(),
     priority: Joi.string().valid("low", "medium", "high", "critical").required(),
     revision: Joi.number().integer().min(0).required(),
+    assignee: Joi.string().hex().length(24).allow(null),
     reason: Joi.string().trim().max(2000).allow("").optional(),
   }),
 }), updateQuality);

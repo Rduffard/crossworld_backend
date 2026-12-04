@@ -25,7 +25,7 @@ const validateUpdateProject = celebrate({
       name: Joi.string().min(2).max(80),
       description: Joi.string().allow("").max(1000),
       repoFullName: Joi.string()
-        .empty("")
+        .trim().allow("", null)
         .pattern(/^[^/]+\/[^/]+$/)
         .messages({
           "string.pattern.base": "repoFullName must be in format 'owner/repo'",
