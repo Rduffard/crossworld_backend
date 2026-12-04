@@ -1,5 +1,6 @@
 const { Joi } = require("celebrate");
 const Project = require("./model");
+const Invitation = require("./invitation-model");
 const Bug = require("../bugs/model");
 const { Graph, Attachment } = require("../work/model");
 const { access, expose } = require("../access");
@@ -39,6 +40,7 @@ async function deleteArchivedProject(req, res) {
     const prior = current.accessHistory.some(entry => !["archive", "restore"].includes(entry.action));
     if (current.visibility === "public" || current.members.some(member => String(member) !== String(current.owner)) ||
         prior || graph?.items.length || graph?.policyHistory?.length || Object.keys(graph?.workflowTemplates || {}).length ||
+        await Invitation.exists({ projectId: project._id }).session(session) ||
         await Bug.exists({ projectId: project._id }).session(session) ||
         await Attachment.exists({ projectId: project._id }).session(session)) {
       throw new ConflictError("Permanent deletion is available for empty private projects without work, members or evidence history. Keep this project archived.");

@@ -174,3 +174,23 @@ criteria text to a fresh Backlog item. Uncheck every criterion. Keep the parent
 only when the clone is a subtask, because subtasks require a parent. Assignment,
 dates, sprint, prerequisites, QA links, workflow metadata, comments, attachments
 and verification history stay associated with their original ticket.
+
+## Invitations and defect evidence
+
+An owner can create an email-bound invitation for an existing or future Crossworld
+account. The token is only returned at issuance, is stored as a hash, and expires
+after seven days. The link keeps the token in the browser fragment and presents an
+explicit acceptance action after login or signup. Acceptance checks the recipient
+email and applies the chosen project role once. Replaying an accepted or revoked
+invitation cannot reinstate membership. Cancelling leaves an audit record. Project
+membership and contents stay private before acceptance.
+
+Defect comment evidence supports HTTPS links without embedded credentials.
+Existing references are preserved. Project owners can upload a local copy from
+the defect Evidence tab or POST a multipart file to
+/squash/comments/:commentId/evidence/:index. Squash stores the original reference
+and migration metadata, and serves the protected copy only after fresh authorization
+for the recorded project, defect and comment. A protected copy replaces the legacy
+link in the active projection. An already distributed external link remains under
+the external host's access controls. Migration uploads file bytes directly and
+does not request the legacy URL from the backend.

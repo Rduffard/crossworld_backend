@@ -1,7 +1,10 @@
 const mongoose = require("mongoose");
 const Comment = require("./model");
 const Bug = require("../bugs/model");
-const { access } = require("../access");
+const { externalLink, exposeEvidence, itemKey, evidenceAccess } = require("./evidence");
+const { Attachment } = require("../work/model");
+const transaction = require("../work/transaction");
+const { access, permit } = require("../access");
 
 const BadRequestError = require("../../../core/errors/bad-request-error");
 const ForbiddenError = require("../../../core/errors/forbidden-error");
@@ -34,7 +37,7 @@ const getComments = async (req, res, next) => {
       .populate("author", "name avatar")
       .lean();
 
-    res.send(comments);
+    res.send(comments.map(exposeEvidence));
   } catch (err) {
     next(err);
   }
@@ -61,12 +64,11 @@ const createComment = async (req, res, next) => {
     }
 
     await requireBugAccess(req.user._id, bugId, "comment");
-    const safeAttachments = Array.isArray(attachments)
-      ? attachments
-          .filter((u) => typeof u === "string")
-          .map((u) => u.trim())
-          .filter(Boolean)
-      : [];
+    if (!Array.isArray(attachments) || attachments.length > 10 ||
+        attachments.some(value => !externalLink(typeof value === "string" ? value.trim() : value))) {
+      throw new BadRequestError("Use up to ten HTTPS evidence links without credentials.");
+    }
+    const safeAttachments = attachments.map(value => value.trim());
 
     const created = await Comment.create({
       bugId,
@@ -112,7 +114,13 @@ const deleteComment = async (req, res, next) => {
       throw new ForbiddenError("You can only delete your own comments");
     }
 
-    await Comment.deleteOne({ _id: commentId });
+    const { project } = await evidenceAccess(req, "comment");
+    await transaction({ project, user: req.user }, async (session, currentProject, role) => {
+      permit(role, "comment");
+      const current = await Comment.findOneAndDelete({ _id: commentId, author: req.user._id }).session(session);
+      if (!current) throw new NotFoundError("Comment not found");
+      await Attachment.deleteMany({ projectId: currentProject._id, itemId: itemKey(commentId) }).session(session);
+    });
 
     res.send({ message: "Comment deleted" });
   } catch (err) {

@@ -20,6 +20,10 @@ const commentSchema = new mongoose.Schema(
       minlength: 1,
       maxlength: 2000,
     },
+    protectedEvidence: [{
+      _id: false, id: String, index: Number, digest: String, name: String, size: Number,
+      actor: mongoose.Schema.Types.ObjectId, at: Date,
+    }],
     attachments: [
       {
         type: String, // Cloudinary URL

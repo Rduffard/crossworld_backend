@@ -22,6 +22,12 @@ const { updateArchive, deleteArchivedProject } = require("./lifecycle");
 router.patch("/:projectId/archive", auth, updateArchive);
 router.delete("/:projectId", auth, deleteArchivedProject);
 
+const invitations = require("./invitations");
+router.post("/invitations/accept", auth, invitations.accept);
+router.get("/:projectId/invitations", auth, invitations.list);
+router.post("/:projectId/invitations", auth, invitations.issue);
+router.delete("/:projectId/invitations/:invitationId", auth, invitations.cancel);
+
 const membership = require("./membership");
 router.get("/:projectId/public", validateProjectIdParam, membership.publicProject);
 router.get("/:projectId/members", auth, membership.listMembers);

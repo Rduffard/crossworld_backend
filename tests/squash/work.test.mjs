@@ -489,4 +489,73 @@ test("Squash work persists with membership, graph integrity, history and existin
     await request("/projects/" + empty._id, { status: 404 });
   });
 
+  await t.test("Invite acceptance and migrated evidence honor project boundaries", async () => {
+    const project = await request("/projects", { method: "POST", body: { name: "Onboarding fixture" }, status: 201 });
+    const base = "/projects/" + project._id;
+    const invite = (email, role = "worker") => request(base + "/invitations", {
+      method: "POST", body: { email, role }, status: 201,
+    });
+    const accept = (token, user, status = 200) => request("/projects/invitations/accept", {
+      method: "POST", body: { token }, user, status,
+    });
+    const first = await invite("future-member@example.com");
+    assert.match(first.token, /^[a-f0-9]{64}$/);
+    const pending = await request(base + "/invitations");
+    assert.equal(pending[0].state, "pending");
+    assert.equal(pending[0].token, undefined);
+    await request(base + "/invitations", { user: outsider, status: 404 });
+    await accept(first.token, outsider, 404);
+    const fresh = await User.create({ name: "Future member", email: "future-member@example.com", password: "test-password" });
+    await request(base + "/work", { user: fresh, status: 404 });
+    assert.ok((await request("/projects", { user: fresh })).every(entry => entry._id !== project._id));
+    const accepted = await Promise.all([accept(first.token, fresh), accept(first.token, fresh)]);
+    assert.ok(accepted.every(entry => entry._id === project._id && entry.role === "worker"));
+    await request(base + "/work", { user: fresh });
+
+    const cancelled = await invite(outsider.email, "qa");
+    await request(base + "/invitations/" + cancelled.invitation.id, { method: "DELETE" });
+    await accept(cancelled.token, outsider, 404);
+    const expired = await invite(outsider.email, "viewer");
+    const Invitation = require("../../src/modules/squash/projects/invitation-model");
+    await Invitation.updateOne({ _id: expired.invitation.id }, { $set: { expiresAt: new Date(Date.now() - 1000) } });
+    await accept(expired.token, outsider, 404);
+    await request(base + "/invitations", { user: fresh, method: "POST", body: { email: member.email, role: "qa" }, status: 403 });
+
+    const defect = await request("/bugs", {
+      method: "POST", body: { projectId: project._id, title: "Legacy evidence fixture" }, status: 201,
+    });
+    const note = await request("/comments", {
+      method: "POST", body: { bugId: defect._id, text: "Legacy evidence",
+        attachments: ["https://legacy.example/evidence"] }, status: 201,
+    });
+    const comments = "/comments?bugId=" + defect._id;
+    assert.equal((await request(comments, { user: fresh }))[0].evidence[0].kind, "legacy");
+    const evidence = () => {
+      const form = new FormData();
+      form.append("file", new Blob(["exact evidence bytes"]), "legacy.txt");
+      return form;
+    };
+    const migrate = "/comments/" + note._id + "/evidence/0";
+    await request(migrate, { user: outsider, method: "POST", body: evidence(), status: 404 });
+    await request(migrate, { user: fresh, method: "POST", body: evidence(), status: 403 });
+    const protectedCopy = await request(migrate, { method: "POST", body: evidence(), status: 201 });
+    assert.equal((await request(migrate, { method: "POST", body: evidence(), status: 201 })).path, protectedCopy.path);
+    const download = protectedCopy.path.replace(/^\/squash/, "");
+    const projected = (await request(comments, { user: fresh }))[0];
+    assert.equal(projected.evidence[0].kind, "protected");
+    assert.equal(projected.attachments[0], protectedCopy.path);
+    assert.ok(!JSON.stringify(projected).includes("https://legacy.example/evidence"));
+    const bytes = await request(download, { user: fresh, raw: true });
+    assert.equal(await bytes.text(), "exact evidence bytes");
+    await request(download, { user: outsider, status: 404 });
+    await request(base + "/members/" + fresh._id, { method: "DELETE" });
+    await accept(first.token, fresh, 404);
+    await request(download, { user: fresh, status: 404 });
+    await request(comments, { user: fresh, status: 404 });
+    await request("/comments/" + note._id, { method: "DELETE" });
+    await request(download, { status: 404 });
+    const { Attachment } = require("../../src/modules/squash/work/model");
+    assert.equal(await Attachment.exists({ _id: protectedCopy.path.split("/").at(-1) }), null);
+  });
+
 });
