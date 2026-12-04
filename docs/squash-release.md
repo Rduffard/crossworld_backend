@@ -19,9 +19,9 @@
 ## Completion
 
 An actionable ticket is complete when its status, prerequisites and child
-work allow it. Project, release, milestone and epic rollups count the first
+work allow it. Project, release, milestone and objective rollups count the first
 actionable ticket on a branch once. Each parent shows its own child progress.
-Sprints count distinct actionable leaves. Empty planning scopes contribute
+Empty planning scopes contribute
 zero units. Linked bugs block testing completion until QA closes or rejects
 them. Deferral leaves the bug open. Cycles are rejected.
 
@@ -89,28 +89,35 @@ returns it to Ready for Dev. QA testing tasks can record verification with
 no status change. Retry an ambiguous submission with the same payload and
 operation ID.
 
-## Conventional work cutover
+## Canonical ticket cutover
 
-Run `node scripts/migrate-squash-conventional.cjs PROJECT_ID PRIOR_GRAPH_MODULE`
-from the production runtime directory to compare the prior and new projections.
-Add `--apply /secure/new-backup.bson` to write the exact prior graph to a new,
-private backup file and apply a revision-guarded update. Use the recorded
-revisions to plan a rollback. A restore must reject intervening edits.
-The migration retains policy and verification history as audit data.
+The existing backend activation runs the consolidation once when it replaces
+the conventional Squash backend. It stops the old writer first, captures a
+private EJSON recovery snapshot, and applies the changes in one MongoDB
+transaction. The snapshot stays in `~/.squash-migration-backups`. The release
+maps Epic records to Objective and Story records to Task, updates published
+demo snapshots, and removes obsolete sprint, defect-link and policy fields.
+Ticket identifiers, parent relationships, evidence, activity history and
+operation receipts stay intact.
 
+For inspection, run `node src/modules/squash/migrate-consolidation.cjs`
+from the runtime directory. `--apply /private/path/before.ejson` creates a
+new recovery file before making changes. `--rollback /private/path/before.ejson`
+restores the previous fields after checking for intervening revisions. Pause
+Squash writers before attempting either write operation.
 ## Archived work and projects
 
 Project owners can archive and restore projects from Project Settings. A project
 keeps its tickets, membership and evidence while archived, and authorized members
 can read it. Public projections and mutation actions are unavailable until restore.
 Permanent deletion requires an archived, private, empty project with no work,
-associations, evidence, policy or member history and exact name confirmation.
+associations, evidence or member history and exact name confirmation.
 
 A ticket's stable link includes its project and ticket UUID. Only an owner can
 archive or restore a ticket. Archive is reversible and keeps comments, evidence,
 identity and history. An archived ticket is excluded from active rollups and
 remains accessible by link or the Show archived filter. Resolve child, inbound
-prerequisite, sprint membership and QA links first. Permanent deletion applies
+prerequisite and QA links first. Permanent deletion applies
 to archived, unused draft tickets with no evidence, meaningful activity or
 prerequisites. Deletion removes ticket content and reserves the old ID and number
 so links cannot resolve to another ticket.
@@ -118,7 +125,7 @@ so links cannot resolve to another ticket.
 Cloning copies type, title, description, priority, labels, estimate and acceptance
 criteria text to a fresh Backlog item. Uncheck every criterion. Keep the parent
 only when the clone is a subtask, because subtasks require a parent. Assignment,
-dates, sprint, prerequisites, QA links, comments, attachments
+dates, prerequisites, QA links, comments, attachments
 and verification history stay associated with their original ticket.
 
 ## Invitations and ticket evidence

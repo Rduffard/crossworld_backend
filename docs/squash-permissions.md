@@ -33,7 +33,7 @@ on protected direct project paths. Unauthenticated protected requests receive
 | GET /bugs, with optional project filter | Only accessible projects | Same | Same | Same | Empty list or 404 for explicit project |
 | POST P/work/:id/verification | Record bug or testing results | Denied | Record bug or assigned testing results | Denied | Denied |
 
-Workers cannot change assignees, discipline, type, hierarchy, sprint,
+Workers cannot change assignees, discipline, type, hierarchy,
 prerequisites or planned dates on existing work. QA and owners record bug
 validation. Recorded implementation determines self-verification or
 independent QA attribution. Membership changes preserve historical assignees.
