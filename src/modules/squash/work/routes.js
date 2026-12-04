@@ -117,11 +117,26 @@ function requireCompletion(items, item, revalidate = false) {
 }
 
 function retainRevalidation(items, previous, req, policy) {
+  const readyReviews = new Set(previous.filter(item => item.status === "review" && !item.waitingOn.length).map(item => item.id));
   const waitingBefore = new Map(previous.filter(item => item.status === "done")
     .map(item => [item.id, item.waitingOn]));
   for (;;) {
     let changed = false;
     for (const projected of projectWork(items, policy).items) {
+      if (projected.status === "review" && readyReviews.has(projected.id) && projected.waitingOn.length && policy.revision) {
+        const review = findItem(items, projected.id);
+        const previousResult = review.activity.findLast(entry => ["verification_recorded", "verification_invalidated"].includes(entry.type));
+        if (previousResult?.type === "verification_recorded" && previousResult.outcome === "pass") {
+          const entry = event(req, "verification_invalidated", { prerequisiteIds: projected.waitingOn });
+          review.activity.push(entry);
+          Object.assign(review, { version: review.version + 1, updatedAt: entry.at });
+          if (review.workflow?.kind === "qa") {
+            Object.assign(review, { status: "ready", claim: null });
+            review.workflow.awaitingAcceptance = false;
+          }
+          changed = true;
+        }
+      }
       if (projected.status !== "done" || !waitingBefore.has(projected.id)) continue;
       const item = findItem(items, projected.id);
       const ids = [...new Set([...(item.revalidationIds || []),
@@ -130,6 +145,14 @@ function retainRevalidation(items, previous, req, policy) {
       const entry = event(req, "revalidation_required", { prerequisiteIds: ids });
       Object.assign(item, { revalidationIds: ids, version: item.version + 1, updatedAt: entry.at });
       item.activity.push(entry);
+      if (item.workflow?.kind && item.workflow.kind !== "feature") {
+        // Reopened prerequisites requeue managed assignments through the same eligibility gate.
+        Object.assign(item, { status: "ready", claim: null });
+        if (item.workflow.kind === "qa") {
+          item.workflow.awaitingAcceptance = false;
+          item.activity.push(event(req, "verification_invalidated", { prerequisiteIds: ids }));
+        }
+      }
       changed = true;
     }
     if (!changed) return;

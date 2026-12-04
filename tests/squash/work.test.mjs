@@ -296,6 +296,26 @@ test("Squash work persists with membership, graph integrity, history and existin
     await manual.post(verified, "acceptance", {}, { user: member, status: 403 });
     assert.equal((await manual.post(verified, "acceptance", {})).status, "done");
 
+    const manualPrerequisite = await manual.make({ title: "Manual prerequisite", status: "review", criteria: criterion });
+    const prerequisitePassed = await manual.post(manualPrerequisite, "verification", evidence());
+    const prerequisiteDone = await manual.post(prerequisitePassed, "acceptance", {});
+    const waitingForOwner = await manual.make({
+      title: "Previously verified while prerequisite was Done", status: "review",
+      prerequisiteIds: [manualPrerequisite.id], criteria: criterion,
+    });
+    await manual.post(waitingForOwner, "verification", evidence());
+    const reopenedManual = await request(manual.work + "/" + manualPrerequisite.id, {
+      method: "PATCH", body: { version: prerequisiteDone.version, status: "review" },
+    });
+    const reconfirmedManual = await manual.post(reopenedManual, "verification", evidence());
+    await manual.post(reconfirmedManual, "acceptance", {});
+    const staleReview = await manual.get(waitingForOwner);
+    assert.equal(staleReview.verification, null);
+    await manual.post(staleReview, "acceptance", {}, { status: 409 });
+    const freshReview = await manual.post(staleReview, "verification", evidence());
+    assert.equal((await manual.post(freshReview, "acceptance", {})).status, "done");
+
+
     const both = await fixture("independent", "owner", "qa");
     const gated = await both.make({ title: "Both gates", status: "review", criteria: criterion });
     await both.post(gated, "acceptance", {}, { status: 409 });
@@ -327,7 +347,8 @@ test("Squash work persists with membership, graph integrity, history and existin
     assert.equal((await solo.post(retested, "verification", evidence())).status, "done");
 
     const featureRelease = await solo.make({ title: "Workflow release", type: "release" });
-    const feature = await solo.make({ title: "Workflow feature", type: "story", parentId: featureRelease.id, criteria: criterion });
+    const feature = await solo.make({ title: "Workflow feature", type: "story", parentId: featureRelease.id,
+      criteria: criterion, prerequisiteIds: [linked.id] });
     const template = {
       engineering: { title: "Implement feature", assigneeId: String(owner._id), priority: "high" },
       qa: { title: "Verify feature", assigneeId: String(owner._id), priority: "critical" },
@@ -380,6 +401,15 @@ test("Squash work persists with membership, graph integrity, history and existin
     const defectRecord = await request("/bugs/" + failedQa.workflow.defectId + "/quality");
     assert.deepEqual(defectRecord.history.map(entry => entry.to), ["assigned", "retest", "verified"]);
     assert.deepEqual(await eligible(), []);
+    const prerequisite = await solo.get(linked);
+    const dependencyUnderReview = await request(solo.work + "/" + linked.id, {
+      method: "PATCH", body: { version: prerequisite.version, status: "review" },
+    });
+    assert.equal((await solo.get(feature)).complete, false);
+    assert.deepEqual(await eligible(), []);
+    await solo.post(dependencyUnderReview, "verification", evidence());
+    const resumed = (await eligible()).filter(item => item.workflow?.featureId === feature.id);
+    assert.deepEqual(resumed.map(item => item.workflow.kind), ["engineering"]);
 
     await request(strict.work + "/templates/feature", { method: "PUT", body: template, status: 409 });
     await put(strict, { ...template, qa: { ...template.qa, assigneeId: String(member._id) } });
