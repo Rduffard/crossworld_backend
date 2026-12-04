@@ -41,6 +41,7 @@ const projectSchema = new mongoose.Schema(
 
     archivedAt: Date,
     visibility: { type: String, enum: ["private", "public"], default: "private" },
+    publicDemo: { type: mongoose.Schema.Types.Mixed, default: undefined },
     publicSummary: { type: String, maxlength: 1000, default: "" },
     memberRoles: { type: mongoose.Schema.Types.Mixed, default: undefined },
     verificationFence: Number,

@@ -28,6 +28,10 @@ router.get("/:projectId/invitations", auth, invitations.list);
 router.post("/:projectId/invitations", auth, invitations.issue);
 router.delete("/:projectId/invitations/:invitationId", auth, invitations.cancel);
 
+const demo = require("./demo");
+router.get("/demos", demo.browse);
+router.patch("/:projectId/demo", auth, demo.publish);
+
 const membership = require("./membership");
 router.get("/:projectId/public", validateProjectIdParam, membership.publicProject);
 router.get("/:projectId/members", auth, membership.listMembers);

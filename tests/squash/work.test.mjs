@@ -558,4 +558,49 @@ test("Squash work persists with membership, graph integrity, history and existin
     assert.equal(await Attachment.exists({ _id: protectedCopy.path.split("/").at(-1) }), null);
   });
 
+  await t.test("Public demonstration publishes only explicitly selected snapshot fields", async () => {
+    const project = await request("/projects", { method: "POST", body: { name: "Public demo fixture" }, status: 201 });
+    const base = "/projects/" + project._id;
+    const work = base + "/work";
+    const showcase = await request(work, { method: "POST", body: {
+      title: "Showcase work", description: "PRIVATE DESCRIPTION", assigneeId: String(owner._id), status: "ready",
+    }, status: 201 });
+    const privateItem = await request(work, { method: "POST", body: { title: "Unselected private work" }, status: 201 });
+    await request(base + "/members", { method: "POST", body: { email: member.email } });
+    const publish = (itemIds, options = {}) => request(base + "/demo", {
+      method: "PATCH", body: { itemIds, confirmed: true }, ...options,
+    });
+    await publish([showcase.id], { status: 409 });
+    await publish([showcase.id], { user: member, status: 403 });
+    await request(base + "/public", { user: null, status: 404 });
+    await request(base + "/visibility", { method: "PATCH", body: {
+      visibility: "public", confirmed: true, publicSummary: "Information selected for demonstration",
+    } });
+    const foreign = await add({ title: "Private foreign project work" });
+    await publish([foreign.id], { status: 400 });
+    await request(base + "/demo", {
+      method: "PATCH", body: { confirmed: false, itemIds: [showcase.id] }, status: 400,
+    });
+    const saved = await publish([showcase.id]);
+    assert.deepEqual(saved.demoItemIds, [showcase.id]);
+    const publicRecord = await request(base + "/public", { user: null });
+    assert.deepEqual(publicRecord.demo, [{
+      number: showcase.number, title: showcase.title, type: "task", status: "ready",
+      priority: "medium", parentNumber: null,
+    }]);
+    assert.ok(!JSON.stringify(publicRecord).includes(privateItem.title));
+    assert.ok(!JSON.stringify(publicRecord).includes("PRIVATE DESCRIPTION"));
+    assert.ok((await request("/projects/demos", { user: null })).some(entry => entry.id === project._id));
+    await request(work, { user: null, status: 401 });
+    await request(work + "/" + showcase.id, {
+      method: "PATCH", body: { version: showcase.version, title: "Unpublished edit" },
+    });
+    assert.equal((await request(base + "/public", { user: null })).demo[0].title, "Showcase work");
+    await request(base + "/visibility", { method: "PATCH", body: { visibility: "private" } });
+    await request(base + "/public", { user: null, status: 404 });
+    assert.ok((await request("/projects/demos", { user: null })).every(entry => entry.id !== project._id));
+    await request(base + "/visibility", { method: "PATCH", body: { visibility: "public", confirmed: true } });
+    assert.equal((await request(base + "/public", { user: null })).demo, undefined);
+  });
+
 });

@@ -194,3 +194,20 @@ for the recorded project, defect and comment. A protected copy replaces the lega
 link in the active projection. An already distributed external link remains under
 the external host's access controls. Migration uploads file bytes directly and
 does not request the legacy URL from the backend.
+
+## Public demonstration
+
+Owners can publish up to 30 active Work items as a snapshot after deliberately
+making a project public. Confirm the selected titles and work metadata in Public
+demo settings. The public response contains the project name, summary and the
+snapshot's ticket number, title, type, status, priority and selected parent
+number. Assignments, criteria, private descriptions, repositories, attachments,
+comments and unselected work are excluded. Work edits do not update an already
+published snapshot. Republish to update it. Returning a project to private
+clears its demo snapshot and removes it from discovery.
+
+Kanban columns share a height based on the available board viewport. Each ticket
+area scrolls independently while its heading and count remain visible. Mobile
+uses horizontal column navigation with the existing column selector. Dragging
+near the top or bottom scrolls only the current column. Opening a ticket keeps
+the board and its scroll positions mounted.

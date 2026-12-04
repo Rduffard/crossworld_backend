@@ -96,16 +96,22 @@ async function visibility(req, res) {
   }), req.body);
   if (visibility === "public" && confirmed !== true) throw new BadRequestError("Confirm publication of the project name and public summary.");
   res.send(await change(req, req.params.projectId, project => ({
-    update: { $set: { visibility, publicSummary: visibility === "public" ? publicSummary : "" } },
+    update: {
+      $set: { visibility, publicSummary: visibility === "public" ? publicSummary : "" },
+      ...(visibility === "private" && { $unset: { publicDemo: 1 } }),
+    },
     event: { action: "visibility", from: project.visibility || "private", to: visibility },
   })));
 }
 
 async function publicProject(req, res) {
-  const project = await Project.findOne({ _id: req.params.projectId, visibility: "public", archivedAt: null }, "name publicSummary").lean();
+  const project = await Project.findOne({ _id: req.params.projectId, visibility: "public", archivedAt: null }, "name publicSummary publicDemo.items").lean();
   if (!project) throw new NotFoundError("Project not found");
   res.set("Cache-Control", "no-store");
-  res.send({ id: String(project._id), name: project.name, summary: project.publicSummary || "" });
+  const publicFields = ["number", "title", "type", "status", "priority", "parentNumber"];
+  const demo = project.publicDemo?.items?.map(item => Object.fromEntries(publicFields.map(field => [field, item[field]])));
+  res.send({ id: String(project._id), name: project.name, summary: project.publicSummary || "",
+    ...(demo?.length && { demo }) });
 }
 
 module.exports = { addMember, editMember, listMembers, history, visibility, publicProject };

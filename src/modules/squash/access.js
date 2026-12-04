@@ -52,7 +52,8 @@ function expose(project, actor) {
   const role = roleFor(project, actor);
   const { _id, name, description, repoFullName, owner, members, createdAt, updatedAt, publicSummary } = project;
   return { _id, name, description, repoFullName, owner, members, createdAt, updatedAt,
-    role, ...(project.archivedAt && { archivedAt: project.archivedAt }), visibility: project.visibility || "private", publicSummary: publicSummary || "" };
+    role, ...(project.archivedAt && { archivedAt: project.archivedAt }),
+    ...(role === "owner" && project.publicDemo && { demoItemIds: project.publicDemo.itemIds }), visibility: project.visibility || "private", publicSummary: publicSummary || "" };
 }
 
 module.exports = { access, permit, roleFor, projectFilter, expose, memberRoles };
