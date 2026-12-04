@@ -13,6 +13,7 @@ const { requestLogger, errorLogger } = require("./core/middleware/logger");
 const {
   registerCommunitySockets,
 } = require("./modules/community/sockets/communitySocket");
+const { bootstrapCreativeCommunity } = require("./modules/community/services/bootstrapCreativeCommunity");
 
 const connectDB = require("./config/db");
 const { PORT } = require("./config/env");
@@ -26,7 +27,9 @@ const io = new Server(server, {
   },
 });
 
-void connectDB();
+void connectDB().then(() => bootstrapCreativeCommunity()).catch((error) => {
+  console.error("Community initialization failed", error.code || error.name);
+});
 
 app.use(requestLogger);
 app.use(corsMiddleware);

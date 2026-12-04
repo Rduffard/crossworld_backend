@@ -20,6 +20,10 @@ const communityNotificationSchema = new mongoose.Schema(
       default: null,
       index: true,
     },
+    actorId: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+    channelId: { type: mongoose.Schema.Types.ObjectId, ref: "CommunityChannel", default: null },
+    targetId: { type: mongoose.Schema.Types.ObjectId, default: null },
+    dedupeKey: { type: String },
     type: {
       type: String,
       required: true,
@@ -38,5 +42,10 @@ const communityNotificationSchema = new mongoose.Schema(
 );
 
 communityNotificationSchema.index({ user: 1, readAt: 1, createdAt: -1 });
+communityNotificationSchema.index({ user: 1, _id: -1 });
+communityNotificationSchema.index({ user: 1, spaceId: 1, dedupeKey: 1 }, {
+  unique: true,
+  partialFilterExpression: { dedupeKey: { $type: "string" } },
+});
 
 module.exports = mongoose.model("CommunityNotification", communityNotificationSchema);

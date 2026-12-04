@@ -27,7 +27,7 @@ test('shared router preserves user, WTWR, Squash, Community and Pale Shelter HTT
   });
   t.mock.method(require(modules+'community/models/CommunitySpace'),'find',filter=>{
     assert.deepEqual(filter,{visibility:'public'});
-    return {sort:()=>({populate:async()=>[]})};
+    return {sort:()=>({limit:()=>({populate:async()=>[]})})};
   });
   t.mock.method(require(modules+'paleshelter/model'),'aggregate',async()=>plays);
 

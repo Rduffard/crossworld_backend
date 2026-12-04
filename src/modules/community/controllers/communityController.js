@@ -3,6 +3,15 @@ const CommunityThread = require("../models/CommunityThread");
 const CommunityComment = require("../models/CommunityComment");
 const CommunityNotification = require("../models/CommunityNotification");
 const CommunityMembership = require("../models/CommunityMembership");
+const CommunityCategory = require("../models/CommunityCategory");
+const { ThreadState, Reaction, Report } = require("../models/ForumState");
+const {
+  annotateThreads, audit, escapeSearch, memberRecipients, mentionsOf, reactionSummary, updateThreadState, upsertOnce,
+} = require("../services/forumState");
+const { notify } = require("../services/notifications");
+const { blockedUserIds, publicIdentity, publicIdentityFields } = require("../services/profiles");
+const { removeSpaceCommunications } = require("../services/communications");
+const { creativeCommunitySlug } = require("../services/bootstrapCreativeCommunity");
 const { emitCommunityEvent } = require("../sockets/communitySocket");
 const {
   canCreateThread,
@@ -10,6 +19,7 @@ const {
   canManageSpaceSettings,
   canModerateSpace,
   canViewSpace,
+  activeRestriction,
   getMembership,
   isSpaceOwner,
 } = require("../middleware/access");
@@ -21,10 +31,35 @@ const UnauthorizedError = require("../../../core/errors/unauthorized-error");
 
 const defaultThreadPageSize = 20;
 const defaultCommentPageSize = 30;
-const authorProjection = "name email avatar";
-const membershipUserProjection = "name email avatar";
-const profanityFilterHook = (value) => value;
+const authorProjection = publicIdentityFields;
+const membershipUserProjection = publicIdentityFields;
 const toObjectIdString = (value) => String(value?._id || value || "");
+const publicPost = (row) => {
+  if (!row) throw new NotFoundError("Community post not found");
+  const post = typeof row.toObject === "function" ? row.toObject() : { ...row };
+  delete post.clientId;
+  return { ...post, author: publicIdentity(post.author) };
+};
+const blockedFilter = async (user, spaceId) => {
+  const blocked = await blockedUserIds(user, spaceId);
+  return blocked.length ? { author: { $nin: blocked } } : {};
+};
+const registerParticipant = (space, user) => space.visibility === "public" && space.joinMode === "open"
+  ? upsertOnce(CommunityMembership, { spaceId: space._id, userId: user._id }, {
+    $setOnInsert: { role: "member", status: "active" },
+  })
+  : null;
+
+async function createOnce(Model, fields, key) {
+  try {
+    return { row: await Model.create(fields), created: true };
+  } catch (error) {
+    if (error.code !== 11000 || !key) throw error;
+    const row = await Model.findOne(key);
+    if (!row) throw error;
+    return { row, created: false };
+  }
+}
 
 const slugify = (value) =>
   String(value)
@@ -50,16 +85,6 @@ const ensureValidSlug = (slug) => {
   }
 };
 
-const ensureUniqueSlug = async (slug, excludeId = null) => {
-  const existing = await CommunitySpace.findOne(
-    excludeId ? { slug, _id: { $ne: excludeId } } : { slug }
-  ).lean();
-
-  if (existing) {
-    throw new ConflictError("A community space with that slug already exists");
-  }
-};
-
 const requireAuthenticatedUser = (user) => {
   if (!user) {
     throw new UnauthorizedError("Authorization required");
@@ -75,7 +100,7 @@ const ensureSpaceExists = async (spaceId) => {
 const ensureThreadExists = async (threadId) => {
   const thread = await CommunityThread.findById(threadId)
     .populate("author", authorProjection)
-    .populate({ path: "spaceId", populate: { path: "owner", select: authorProjection } });
+    .populate({ path: "spaceId", select: "name slug description icon visibility joinMode owner lastActiveAt" });
   if (!thread) throw new NotFoundError("Community thread not found");
   return thread;
 };
@@ -98,9 +123,8 @@ const attachMembershipData = async (spaces, viewerId = null) => {
 
   const memberships = await CommunityMembership.find({
     spaceId: { $in: spaces.map((space) => space._id) },
-    status: { $in: ["active", "pending"] },
   })
-    .select("spaceId userId role status createdAt updatedAt")
+    .select("spaceId userId role status mutedUntil suspendedUntil createdAt updatedAt")
     .populate("userId", membershipUserProjection)
     .lean();
 
@@ -112,7 +136,7 @@ const attachMembershipData = async (spaces, viewerId = null) => {
   }, {});
 
   return spaces.map((space) => {
-    const raw = typeof space.toObject === "function" ? space.toObject() : { ...space };
+    const { unreadCounters, ...raw } = typeof space.toObject === "function" ? space.toObject() : { ...space };
     const spaceMemberships = bySpaceId[String(space._id)] || [];
     const activeMembers = spaceMemberships.filter((membership) => membership.status === "active");
     const pendingMembers = spaceMemberships.filter((membership) => membership.status === "pending");
@@ -122,12 +146,16 @@ const attachMembershipData = async (spaces, viewerId = null) => {
         ) || null
       : null;
 
+    const managesMembers = isSpaceOwner(viewerId, space) ||
+      (viewerMembership?.status === "active" && viewerMembership.role === "admin");
     return {
       ...raw,
-      members: activeMembers.map((membership) => membership.userId),
-      memberRequests: pendingMembers.map((membership) => membership.userId),
+      owner: publicIdentity(raw.owner),
+      members: activeMembers.slice(0, 50).map((membership) => publicIdentity(membership.userId)),
+      memberRequests: managesMembers ? pendingMembers.slice(0, 50).map((membership) => publicIdentity(membership.userId)) : [],
       memberCount: activeMembers.length,
-      pendingCount: pendingMembers.length,
+      pendingCount: managesMembers ? pendingMembers.length : 0,
+      unreadCount: unreadCounters?.find(({ user }) => toObjectIdString(user) === String(viewerId))?.unreadCount || 0,
       viewerMembership: viewerMembership
         ? { role: viewerMembership.role, status: viewerMembership.status }
         : null,
@@ -138,29 +166,16 @@ const attachMembershipData = async (spaces, viewerId = null) => {
 const getSerializedSpaceBySlugOrThrow = async (slug, viewerId = null) => {
   const space = await CommunitySpace.findOne({ slug }).populate("owner", authorProjection);
   if (!space) throw new NotFoundError("Community space not found");
-  await ensureOwnerMembership(space);
+  await requireSpaceViewAuthorization(viewerId, space);
   const [serialized] = await attachMembershipData([space], viewerId);
   return serialized;
 };
 
 const getSerializedSpaceByIdOrThrow = async (spaceId, viewerId = null) => {
   const space = await ensureSpaceExists(spaceId);
-  await ensureOwnerMembership(space);
+  await requireSpaceViewAuthorization(viewerId, space);
   const [serialized] = await attachMembershipData([space], viewerId);
   return serialized;
-};
-
-const getActiveMemberIds = async (space) => {
-  const activeMemberships = await CommunityMembership.find({
-    spaceId: space._id,
-    status: "active",
-  })
-    .select("userId")
-    .lean();
-
-  const ids = new Set([String(space.owner._id || space.owner)]);
-  activeMemberships.forEach((membership) => ids.add(String(membership.userId)));
-  return Array.from(ids);
 };
 
 const ensureUnreadCounter = (space, userId) => {
@@ -170,41 +185,15 @@ const ensureUnreadCounter = (space, userId) => {
   }
 };
 
-const incrementUnreadCounters = (space, recipientIds, actorId) => {
-  recipientIds.forEach((recipientId) => {
-    if (String(recipientId) === String(actorId)) return;
-    const counter = space.unreadCounters.find(
-      (entry) => toObjectIdString(entry.user) === String(recipientId)
-    );
-    if (counter) counter.unreadCount += 1;
-    else space.unreadCounters.push({ user: recipientId, unreadCount: 1, lastReadAt: null });
-  });
-};
-
 const pruneUnreadCounter = (space, userId) => {
   space.unreadCounters = space.unreadCounters.filter(
     (entry) => toObjectIdString(entry.user) !== String(userId)
   );
 };
 
-const createNotifications = async ({ recipients, actorId, type, spaceId, threadId, payload }) => {
-  const docs = recipients
-    .filter((recipientId) => String(recipientId) !== String(actorId))
-    .map((recipientId) => ({
-      user: recipientId,
-      spaceId: spaceId || null,
-      threadId: threadId || null,
-      type,
-      payload,
-    }));
-
-  if (docs.length) await CommunityNotification.insertMany(docs);
-};
-
 const requireSpaceViewAuthorization = async (user, space) => {
   if (!(await canViewSpace(user, space))) {
-    if (!user) throw new UnauthorizedError("Authorization required");
-    throw new ForbiddenError("You do not have access to this space");
+    throw new NotFoundError("Community space not found");
   }
 };
 
@@ -264,33 +253,41 @@ const ensureTargetManageable = (actor, space, membership) => {
     throw new ForbiddenError("Only the space owner can manage admins");
   }
 };
+const membershipVersion = ({ _id, role, status, mutedUntil, suspendedUntil }) => ({
+  _id, role, status, mutedUntil: mutedUntil ?? null, suspendedUntil: suspendedUntil ?? null,
+});
+const changedMembership = () => new ConflictError("Community membership changed. Refresh to retry.");
 
 const listSpaces = async (req, res, next) => {
   try {
     const search = req.query.search ? req.query.search.trim() : "";
-    const query = search ? { name: { $regex: search, $options: "i" } } : {};
+    const query = search ? { name: { $regex: escapeSearch(search), $options: "i" } } : {};
     const authUserId = req.user?._id;
 
     if (authUserId) {
-      const activeMembershipSpaceIds = await CommunityMembership.find({
-        userId: authUserId,
-        status: "active",
-      }).distinct("spaceId");
+      const [activeMembershipSpaceIds, excluded] = await Promise.all([
+        CommunityMembership.find({ userId: authUserId, status: "active" }).distinct("spaceId"),
+        CommunityMembership.find({
+          userId: authUserId,
+          $or: [{ status: "banned" }, { suspendedUntil: { $gt: new Date() } }],
+        }).distinct("spaceId"),
+      ]);
 
       query.$or = [
         { visibility: "public" },
         { owner: authUserId },
         { _id: { $in: activeMembershipSpaceIds } },
       ];
+      query._id = { $nin: excluded };
     } else {
       query.visibility = "public";
     }
 
     const spaces = await CommunitySpace.find(query)
       .sort({ lastActiveAt: -1, createdAt: -1, name: 1 })
+      .limit(100)
       .populate("owner", authorProjection);
 
-    await Promise.all(spaces.map((space) => ensureOwnerMembership(space)));
     res.send(await attachMembershipData(spaces, authUserId));
   } catch (err) {
     next(err);
@@ -312,7 +309,7 @@ const createSpace = async (req, res, next) => {
     const name = req.body.name.trim();
     const slug = slugify(req.body.slug || name);
     ensureValidSlug(slug);
-    await ensureUniqueSlug(slug);
+    if (slug === creativeCommunitySlug) throw new ConflictError("That community address is reserved");
 
     const createdSpace = await CommunitySpace.create({
       name,
@@ -326,24 +323,18 @@ const createSpace = async (req, res, next) => {
       lastActiveAt: new Date(),
     });
 
-    await CommunityMembership.create({
-      spaceId: createdSpace._id,
-      userId: req.user._id,
-      role: "owner",
-      status: "active",
-    });
+    await ensureOwnerMembership(createdSpace);
 
     const populatedSpace = await getSerializedSpaceByIdOrThrow(createdSpace._id, req.user._id);
     emitCommunityEvent({
       eventName: "community:spaceCreated",
-      payload: populatedSpace,
-      namespaceWide: true,
+      payload: { spaceId: String(createdSpace._id) },
       spaceId: String(createdSpace._id),
     });
 
     res.status(201).send(populatedSpace);
   } catch (err) {
-    next(err);
+    next(err.code === 11000 ? new ConflictError("A community space with that slug already exists") : err);
   }
 };
 
@@ -357,10 +348,12 @@ const updateSpace = async (req, res, next) => {
       space.name = req.body.name.trim();
     }
 
-    if (req.body.slug !== undefined || req.body.name !== undefined) {
-      const nextSlug = slugify(req.body.slug || space.slug || req.body.name || space.name);
+    if (req.body.slug !== undefined) {
+      const nextSlug = slugify(req.body.slug);
       ensureValidSlug(nextSlug);
-      await ensureUniqueSlug(nextSlug, space._id);
+      if (nextSlug !== space.slug && [nextSlug, space.slug].includes(creativeCommunitySlug)) {
+        throw new ConflictError("That community address is reserved");
+      }
       space.slug = nextSlug;
     }
 
@@ -379,17 +372,17 @@ const updateSpace = async (req, res, next) => {
 
     await space.save();
     const serializedSpace = await getSerializedSpaceByIdOrThrow(space._id, req.user?._id);
+    await audit({ actor: req.user, action: "space.update", spaceId: space._id, targetId: space._id });
 
     emitCommunityEvent({
       eventName: "community:spaceUpdated",
-      payload: serializedSpace,
-      namespaceWide: true,
+      payload: { spaceId: String(space._id) },
       spaceId: String(space._id),
     });
 
     res.send(serializedSpace);
   } catch (err) {
-    next(err);
+    next(err.code === 11000 ? new ConflictError("A community space with that slug already exists") : err);
   }
 };
 
@@ -398,6 +391,10 @@ const deleteSpace = async (req, res, next) => {
     const space = await ensureSpaceExists(req.params.spaceId);
     await ensureOwnerMembership(space);
     requireOwnerAuthorization(req.user, space);
+    if (space.slug === creativeCommunitySlug &&
+        await CommunitySpace.exists({ _id: space._id, creativeSeedVersion: { $exists: true } })) {
+      throw new ConflictError("The primary Creative community cannot be removed");
+    }
 
     const threads = await CommunityThread.find({ spaceId: space._id }).select("_id").lean();
     const threadIds = threads.map((thread) => thread._id);
@@ -407,13 +404,17 @@ const deleteSpace = async (req, res, next) => {
       $or: [{ spaceId: space._id }, { threadId: { $in: threadIds } }],
     });
     await CommunityMembership.deleteMany({ spaceId: space._id });
+    await Promise.all([
+      CommunityCategory.deleteMany({ spaceId: space._id }), ThreadState.deleteMany({ spaceId: space._id }),
+      Reaction.deleteMany({ spaceId: space._id }), Report.deleteMany({ spaceId: space._id }),
+      removeSpaceCommunications(space._id),
+    ]);
     await CommunityThread.deleteMany({ spaceId: space._id });
     await CommunitySpace.deleteOne({ _id: space._id });
 
     emitCommunityEvent({
       eventName: "community:spaceDeleted",
       payload: { _id: String(space._id), slug: space.slug },
-      namespaceWide: true,
       spaceId: String(space._id),
     });
 
@@ -434,17 +435,21 @@ const listThreads = async (req, res, next) => {
 
     await requireSpaceViewAuthorization(req.user, space);
 
-    const threadQuery = { spaceId: req.params.spaceId };
+    const threadQuery = { spaceId: req.params.spaceId, ...await blockedFilter(req.user, space._id) };
     if (search) {
-      threadQuery.title = { $regex: search, $options: "i" };
+      const literal = { $regex: escapeSearch(search), $options: "i" };
+      threadQuery.$or = [{ title: literal }, { body: literal }];
     }
+    if (req.query.categoryId) threadQuery.categoryId = req.query.categoryId;
 
     const totalItems = await CommunityThread.countDocuments(threadQuery);
     const totalPages = totalItems ? Math.ceil(totalItems / limit) : 1;
-    const sortQuery =
-      sort === "most_active"
-        ? { pinned: -1, replyCount: -1, lastActivityAt: -1, createdAt: -1 }
-        : { pinned: -1, createdAt: -1 };
+    const sortQuery = {
+      most_active: { pinned: -1, replyCount: -1, lastActivityAt: -1, _id: -1 },
+      recent: { pinned: -1, lastActivityAt: -1, _id: -1 },
+      oldest: { pinned: -1, createdAt: 1, _id: 1 },
+      newest: { pinned: -1, createdAt: -1, _id: -1 },
+    }[sort];
 
     const threads = await CommunityThread.find(threadQuery)
       .sort(sortQuery)
@@ -455,7 +460,7 @@ const listThreads = async (req, res, next) => {
 
     res.send({
       space,
-      threads,
+      threads: await annotateThreads(threads.map(publicPost), space._id, req.user),
       pagination: {
         page,
         limit,
@@ -474,52 +479,48 @@ const listThreads = async (req, res, next) => {
 const createThread = async (req, res, next) => {
   try {
     const space = await ensureSpaceExists(req.params.spaceId);
-    await ensureOwnerMembership(space);
     await requireSpacePostAuthorization(req.user, space);
 
     const wantsModerationFlags =
       req.body.pinned !== undefined || req.body.locked !== undefined;
 
-    if (wantsModerationFlags && !(await canModerateSpace(req.user, space))) {
+    const category = req.body.categoryId && await CommunityCategory.findOne({
+      spaceId: space._id, _id: req.body.categoryId, archived: false,
+    });
+    if (req.body.categoryId && !category) throw new NotFoundError("Open category not found");
+    if ((wantsModerationFlags || category?.announcements) && !(await canModerateSpace(req.user, space))) {
       throw new ForbiddenError("Only moderators, admins, or owners can pin or lock threads");
     }
 
-    const createdThread = await CommunityThread.create({
-      title: profanityFilterHook(req.body.title.trim()),
-      body: req.body.body ? profanityFilterHook(req.body.body.trim()) : "",
+    const clientKey = req.body.clientId && { spaceId: space._id, author: req.user._id, clientId: req.body.clientId };
+    const { row: createdThread, created } = await createOnce(CommunityThread, {
+      title: req.body.title.trim(),
+      body: req.body.body?.trim() || "",
       spaceId: space._id,
       author: req.user._id,
+      categoryId: category?._id || null,
+      ...(clientKey || {}),
       pinned: Boolean(req.body.pinned),
       locked: Boolean(req.body.locked),
       lastActivityAt: new Date(),
-    });
-
-    const recipientIds = await getActiveMemberIds(space);
-    space.lastActiveAt = new Date();
-    incrementUnreadCounters(space, recipientIds, req.user._id);
-    await space.save();
-
-    await createNotifications({
-      recipients: recipientIds,
-      actorId: req.user._id,
-      type: "community.thread.created",
-      spaceId: space._id,
-      threadId: createdThread._id,
-      payload: { title: createdThread.title },
-    });
+    }, clientKey);
 
     const populatedThread = await CommunityThread.findById(createdThread._id)
       .populate("author", authorProjection)
-      .populate("spaceId")
       .lean();
+    const response = publicPost(populatedThread);
 
-    emitCommunityEvent({
-      eventName: "community:threadCreated",
-      payload: populatedThread,
-      spaceId: String(space._id),
-    });
-
-    res.status(201).send(populatedThread);
+    if (created) {
+      await registerParticipant(space, req.user);
+      await CommunitySpace.updateOne({ _id: space._id }, { $max: { lastActiveAt: new Date() } });
+      const mentions = await memberRecipients(space, mentionsOf(createdThread.body));
+      const recipients = category?.announcements ? await memberRecipients(space) : [];
+      const notification = { actorId: req.user._id, spaceId: space._id, threadId: createdThread._id, targetId: createdThread._id };
+      await notify({ ...notification, recipients: mentions, type: "mention" });
+      await notify({ ...notification, recipients: recipients.filter((id) => !mentions.includes(id)), type: "announcement" });
+      emitCommunityEvent({ eventName: "community:threadCreated", payload: response, spaceId: String(space._id) });
+    }
+    res.status(created ? 201 : 200).send(response);
   } catch (err) {
     next(err);
   }
@@ -529,17 +530,16 @@ const moderateThread = async (req, res, next) => {
   try {
     const thread = await ensureThreadExists(req.params.threadId);
     const space = await ensureSpaceExists(thread.spaceId._id || thread.spaceId);
-    await ensureOwnerMembership(space);
     await requireModerationAuthorization(req.user, space);
 
     if (req.body.pinned !== undefined) thread.pinned = req.body.pinned;
     if (req.body.locked !== undefined) thread.locked = req.body.locked;
     await thread.save();
 
-    const updatedThread = await CommunityThread.findById(thread._id)
+    await audit({ actor: req.user, action: "thread.status", spaceId: space._id, targetId: thread._id, details: req.body });
+    const updatedThread = publicPost(await CommunityThread.findById(thread._id)
       .populate("author", authorProjection)
-      .populate("spaceId")
-      .lean();
+      .lean());
 
     emitCommunityEvent({
       eventName: "community:threadUpdated",
@@ -558,14 +558,19 @@ const deleteThread = async (req, res, next) => {
   try {
     const thread = await ensureThreadExists(req.params.threadId);
     const space = await ensureSpaceExists(thread.spaceId._id || thread.spaceId);
-    await ensureOwnerMembership(space);
-    await requireModerationAuthorization(req.user, space);
+    await requireSpaceViewAuthorization(req.user, space);
+    if (toObjectIdString(thread.author) !== req.user._id) await requireModerationAuthorization(req.user, space);
+    else await requireSpacePostAuthorization(req.user, space);
 
+    const commentIds = await CommunityComment.distinct("_id", { threadId: thread._id });
     await CommunityComment.deleteMany({ threadId: thread._id });
-    await CommunityNotification.deleteMany({
-      $or: [{ threadId: thread._id }, { spaceId: space._id }],
-    });
+    await CommunityNotification.deleteMany({ spaceId: space._id, threadId: thread._id });
+    await ThreadState.deleteMany({ spaceId: space._id, threadId: thread._id });
+    await Reaction.deleteMany({ spaceId: space._id, $or: [
+      { targetKind: "thread", targetId: thread._id }, { targetKind: "comment", targetId: { $in: commentIds } },
+    ] });
     await CommunityThread.deleteOne({ _id: thread._id });
+    await audit({ actor: req.user, action: "thread.delete", spaceId: space._id, targetId: thread._id });
 
     emitCommunityEvent({
       eventName: "community:threadRemoved",
@@ -582,26 +587,41 @@ const deleteThread = async (req, res, next) => {
 
 const listComments = async (req, res, next) => {
   try {
-    const page = getSafePage(req.query.page);
+    let page = getSafePage(req.query.page);
     const limit = getSafeLimit(req.query.limit, defaultCommentPageSize, 100);
-    const skip = (page - 1) * limit;
     const thread = await ensureThreadExists(req.params.threadId);
     const space = await getSerializedSpaceByIdOrThrow(thread.spaceId._id || thread.spaceId, req.user?._id);
 
     await requireSpaceViewAuthorization(req.user, space);
 
-    const totalItems = await CommunityComment.countDocuments({ threadId: req.params.threadId });
+    const blocked = await blockedFilter(req.user, space._id);
+    if (blocked.author?.$nin.includes(toObjectIdString(thread.author))) throw new NotFoundError("Community thread not found");
+    const filter = { threadId: thread._id, ...blocked };
+    if (req.query.postId) {
+      const post = await CommunityComment.findOne({ ...filter, _id: req.query.postId }).select("createdAt").lean();
+      if (!post) throw new NotFoundError("Community reply not found");
+      const prior = await CommunityComment.countDocuments({ ...filter, $or: [
+        { createdAt: { $lt: post.createdAt } },
+        { createdAt: post.createdAt, _id: { $lt: post._id } },
+      ] });
+      page = Math.floor(prior / limit) + 1;
+    }
+    const totalItems = await CommunityComment.countDocuments(filter);
     const totalPages = totalItems ? Math.ceil(totalItems / limit) : 1;
-    const comments = await CommunityComment.find({ threadId: req.params.threadId })
-      .sort({ createdAt: 1 })
-      .skip(skip)
+    const comments = await CommunityComment.find(filter)
+      .sort({ createdAt: 1, _id: 1 })
+      .skip((page - 1) * limit)
       .limit(limit)
       .populate("author", authorProjection)
       .lean();
 
+    const reactions = await reactionSummary(space._id, "comment", comments.map(({ _id }) => _id), req.user);
+    const [serializedThread] = await annotateThreads([publicPost(thread)], space._id, req.user);
     res.send({
-      thread,
-      comments,
+      thread: serializedThread,
+      comments: comments.map((comment) => ({
+        ...publicPost(comment), reactions: reactions.get(toObjectIdString(comment._id)) || {},
+      })),
       pagination: {
         page,
         limit,
@@ -622,47 +642,57 @@ const createComment = async (req, res, next) => {
     if (!thread) throw new NotFoundError("Community thread not found");
 
     const space = await ensureSpaceExists(thread.spaceId);
-    await ensureOwnerMembership(space);
     await requireSpacePostAuthorization(req.user, space);
+    const blocked = await blockedFilter(req.user, space._id);
+    if (blocked.author?.$nin.includes(toObjectIdString(thread.author))) throw new NotFoundError("Community thread not found");
     if (thread.locked) throw new ForbiddenError("Thread is locked");
+    if (thread.categoryId && await CommunityCategory.exists({ _id: thread.categoryId, spaceId: space._id, archived: true })) {
+      throw new ForbiddenError("Category is archived");
+    }
 
-    const body = profanityFilterHook(req.body.body.trim());
-    const createdComment = await CommunityComment.create({
+    const parent = req.body.replyToId && await CommunityComment.findOne({
+      _id: req.body.replyToId, threadId: thread._id, ...blocked,
+    }).select("author").lean();
+    if (req.body.replyToId && !parent) throw new NotFoundError("Community reply not found");
+    const body = req.body.body.trim();
+    const clientKey = req.body.clientId && { threadId: thread._id, author: req.user._id, clientId: req.body.clientId };
+    const { row: createdComment, created } = await createOnce(CommunityComment, {
       body,
       threadId: thread._id,
       author: req.user._id,
-    });
+      replyToId: parent?._id || null,
+      ...(clientKey || {}),
+    }, clientKey);
 
-    thread.replyCount += 1;
-    thread.lastActivityAt = new Date();
-    await thread.save();
-
-    const recipientIds = await getActiveMemberIds(space);
-    space.lastActiveAt = new Date();
-    incrementUnreadCounters(space, recipientIds, req.user._id);
-    await space.save();
-
-    await createNotifications({
-      recipients: recipientIds,
-      actorId: req.user._id,
-      type: "community.comment.created",
-      spaceId: space._id,
-      threadId: thread._id,
-      payload: { bodyPreview: body.slice(0, 120) },
-    });
-
-    const populatedComment = await CommunityComment.findById(createdComment._id)
+    const populatedComment = publicPost(await CommunityComment.findById(createdComment._id)
       .populate("author", authorProjection)
-      .lean();
+      .lean());
 
-    emitCommunityEvent({
-      eventName: "community:commentCreated",
-      payload: { ...populatedComment, threadId: String(thread._id), spaceId: String(space._id) },
-      spaceId: String(space._id),
-      threadId: String(thread._id),
-    });
-
-    res.status(201).send(populatedComment);
+    if (created) {
+      await registerParticipant(space, req.user);
+      const now = new Date();
+      await Promise.all([
+        CommunityThread.updateOne({ _id: thread._id }, { $inc: { replyCount: 1 }, $max: { lastActivityAt: now } }),
+        CommunitySpace.updateOne({ _id: space._id }, { $max: { lastActiveAt: now } }),
+        updateThreadState(space._id, thread._id, req.user, { $max: { readAt: now } }),
+      ]);
+      const mentions = await memberRecipients(space, mentionsOf(body));
+      const direct = Array.from(new Set([toObjectIdString(thread.author), toObjectIdString(parent?.author)]))
+        .filter((id) => id && !mentions.includes(id));
+      const subscribers = await ThreadState.find({ spaceId: space._id, threadId: thread._id, subscribed: true })
+        .distinct("userId");
+      const subscribersOnly = subscribers.map(toObjectIdString).filter((id) => !mentions.includes(id) && !direct.includes(id));
+      const notification = { actorId: req.user._id, spaceId: space._id, threadId: thread._id, targetId: createdComment._id };
+      await notify({ ...notification, recipients: mentions, type: "mention" });
+      await notify({ ...notification, recipients: direct, type: "reply" });
+      await notify({ ...notification, recipients: subscribersOnly, type: "subscription" });
+      emitCommunityEvent({
+        eventName: "community:commentCreated",
+        payload: { ...populatedComment, threadId: String(thread._id), spaceId: String(space._id) },
+        spaceId: String(space._id), threadId: String(thread._id),
+      });
+    }
+    res.status(created ? 201 : 200).send(populatedComment);
   } catch (err) {
     next(err);
   }
@@ -675,12 +705,15 @@ const deleteComment = async (req, res, next) => {
     if (!thread) throw new NotFoundError("Community thread not found");
 
     const space = await ensureSpaceExists(thread.spaceId);
-    await ensureOwnerMembership(space);
-    await requireModerationAuthorization(req.user, space);
+    await requireSpaceViewAuthorization(req.user, space);
+    if (toObjectIdString(comment.author) !== req.user._id) await requireModerationAuthorization(req.user, space);
+    else await requireSpacePostAuthorization(req.user, space);
 
-    await CommunityComment.deleteOne({ _id: comment._id });
-    thread.replyCount = Math.max(0, thread.replyCount - 1);
-    await thread.save();
+    const { deletedCount } = await CommunityComment.deleteOne({ _id: comment._id });
+    if (deletedCount) await CommunityThread.updateOne({ _id: thread._id, replyCount: { $gt: 0 } }, { $inc: { replyCount: -1 } });
+    await Reaction.deleteMany({ spaceId: space._id, targetKind: "comment", targetId: comment._id });
+    await CommunityNotification.deleteMany({ spaceId: space._id, targetId: comment._id });
+    await audit({ actor: req.user, action: "comment.delete", spaceId: space._id, targetId: comment._id });
 
     emitCommunityEvent({
       eventName: "community:commentRemoved",
@@ -711,6 +744,7 @@ const joinSpace = async (req, res, next) => {
 
     const membership = await getMembership(req.user._id, space._id);
     if (membership?.status === "banned") throw new ForbiddenError("You are banned from this space");
+    if (activeRestriction(membership?.suspendedUntil)) throw new ForbiddenError("Membership is temporarily suspended");
     if (membership?.status === "active") {
       return res.send(await getSerializedSpaceByIdOrThrow(space._id, req.user._id));
     }
@@ -718,11 +752,12 @@ const joinSpace = async (req, res, next) => {
       throw new ForbiddenError("This space does not allow direct joining");
     }
 
-    await CommunityMembership.findOneAndUpdate(
-      { spaceId: space._id, userId: req.user._id },
-      { $set: { role: membership?.role || "member", status: "active" } },
-      { upsert: true, new: true, setDefaultsOnInsert: true }
-    );
+    const joined = membership
+      ? await CommunityMembership.findOneAndUpdate(membershipVersion(membership), { $set: { status: "active" } }, { new: true })
+      : await upsertOnce(CommunityMembership, { spaceId: space._id, userId: req.user._id }, {
+        $setOnInsert: { role: "member", status: "active" },
+      });
+    if (!joined || joined.status !== "active" || activeRestriction(joined.suspendedUntil)) throw changedMembership();
 
     ensureUnreadCounter(space, req.user._id);
     await space.save();
@@ -749,6 +784,7 @@ const requestSpaceAccess = async (req, res, next) => {
 
     const membership = await getMembership(req.user._id, space._id);
     if (membership?.status === "banned") throw new ForbiddenError("You are banned from this space");
+    if (activeRestriction(membership?.suspendedUntil)) throw new ForbiddenError("Membership is temporarily suspended");
     if (membership?.status === "active") return res.send({ message: "Already a member" });
     if (space.joinMode !== "request") {
       throw new ForbiddenError("This space does not accept access requests");
@@ -757,17 +793,10 @@ const requestSpaceAccess = async (req, res, next) => {
       throw new ConflictError("You have already requested access to this space");
     }
 
-    await CommunityMembership.findOneAndUpdate(
-      { spaceId: space._id, userId: req.user._id },
-      { $set: { role: membership?.role || "member", status: "pending" } },
-      { upsert: true, new: true, setDefaultsOnInsert: true }
-    );
-
-    emitCommunityEvent({
-      eventName: "community:requestCreated",
-      payload: { spaceId: String(space._id), userId: String(req.user._id) },
-      spaceId: String(space._id),
+    const requested = await upsertOnce(CommunityMembership, { spaceId: space._id, userId: req.user._id }, {
+      $setOnInsert: { role: "member", status: "pending" },
     });
+    if (requested.status !== "pending") throw changedMembership();
 
     res.send({ message: "Access request submitted" });
   } catch (err) {
@@ -780,20 +809,27 @@ const listMembers = async (req, res, next) => {
     const space = await getSerializedSpaceByIdOrThrow(req.params.spaceId, req.user?._id);
     await requireSpaceViewAuthorization(req.user, space);
 
-    const memberships = await CommunityMembership.find({ spaceId: req.params.spaceId })
+    const canManage = await canManageMembers(req.user, space);
+    const memberships = await CommunityMembership.find({
+      spaceId: req.params.spaceId, ...(canManage ? {} : { status: "active", $or: [
+        { suspendedUntil: null }, { suspendedUntil: { $lte: new Date() } },
+      ] }),
+    })
       .populate("userId", membershipUserProjection)
       .sort({ status: 1, role: -1, createdAt: 1 })
+      .limit(200)
       .lean();
 
     res.send({
       space,
       members: memberships.map((membership) => ({
         _id: String(membership._id),
-        user: membership.userId,
+        user: publicIdentity(membership.userId),
         role: membership.role,
         status: membership.status,
         createdAt: membership.createdAt,
         updatedAt: membership.updatedAt,
+        ...(canManage && { mutedUntil: membership.mutedUntil, suspendedUntil: membership.suspendedUntil }),
       })),
     });
   } catch (err) {
@@ -812,9 +848,12 @@ const approveMember = async (req, res, next) => {
       throw new BadRequestError("Only pending requests can be approved");
     }
 
+    const approval = await CommunityMembership.updateOne({
+      _id: membership._id, status: "pending",
+    }, { $set: { status: "active", role: membership.role || "member" } });
+    if (!approval.modifiedCount) throw changedMembership();
     membership.status = "active";
-    membership.role = membership.role || "member";
-    await membership.save();
+    await audit({ actor: req.user, action: "member.approve", spaceId: space._id, targetId: req.params.userId });
     ensureUnreadCounter(space, req.params.userId);
     await space.save();
 
@@ -846,6 +885,7 @@ const promoteMember = async (req, res, next) => {
     if (membership.status !== "active") {
       throw new BadRequestError("Only active members can be promoted");
     }
+    const version = membershipVersion(membership);
 
     if (membership.role === "member") {
       membership.role = "moderator";
@@ -860,7 +900,9 @@ const promoteMember = async (req, res, next) => {
       throw new BadRequestError("This member cannot be promoted");
     }
 
-    await membership.save();
+    const update = await CommunityMembership.updateOne(version, { $set: { role: membership.role } });
+    if (!update.modifiedCount) throw changedMembership();
+    await audit({ actor: req.user, action: "member.promote", spaceId: space._id, targetId: req.params.userId, details: { role: membership.role } });
     emitCommunityEvent({
       eventName: "community:memberRoleChanged",
       payload: {
@@ -889,6 +931,7 @@ const demoteMember = async (req, res, next) => {
     if (membership.status !== "active") {
       throw new BadRequestError("Only active members can be demoted");
     }
+    const version = membershipVersion(membership);
 
     if (membership.role === "admin") {
       if (!isSpaceOwner(req.user, space)) {
@@ -903,7 +946,9 @@ const demoteMember = async (req, res, next) => {
       throw new BadRequestError("This member cannot be demoted");
     }
 
-    await membership.save();
+    const update = await CommunityMembership.updateOne(version, { $set: { role: membership.role } });
+    if (!update.modifiedCount) throw changedMembership();
+    await audit({ actor: req.user, action: "member.demote", spaceId: space._id, targetId: req.params.userId, details: { role: membership.role } });
     emitCommunityEvent({
       eventName: "community:memberRoleChanged",
       payload: {
@@ -930,21 +975,21 @@ const banMember = async (req, res, next) => {
     const membership = await getTargetMembershipOrThrow(space._id, req.params.userId);
     ensureTargetManageable(req.user, space, membership);
 
+    if (membership.status === "banned") return res.send({ message: "Member banned" });
+    const banned = await CommunityMembership.updateOne(membershipVersion(membership), {
+      $set: { role: "member", status: "banned" },
+    });
+    if (!banned.modifiedCount) throw changedMembership();
     membership.status = "banned";
-    if (membership.role !== "owner") membership.role = "member";
-    await membership.save();
+    membership.role = "member";
+    await audit({ actor: req.user, action: "member.ban", spaceId: space._id, targetId: req.params.userId });
 
     pruneUnreadCounter(space, req.params.userId);
     await space.save();
 
     emitCommunityEvent({
       eventName: "community:memberBanned",
-      payload: {
-        spaceId: String(space._id),
-        userId: String(req.params.userId),
-        role: membership.role,
-        status: membership.status,
-      },
+      payload: { spaceId: String(space._id) },
       spaceId: String(space._id),
     });
 
@@ -963,13 +1008,15 @@ const removeMember = async (req, res, next) => {
     const membership = await getTargetMembershipOrThrow(space._id, req.params.userId);
     ensureTargetManageable(req.user, space, membership);
 
-    await CommunityMembership.deleteOne({ _id: membership._id });
+    const removal = await CommunityMembership.deleteOne(membershipVersion(membership));
+    if (!removal.deletedCount) throw changedMembership();
+    await audit({ actor: req.user, action: "member.remove", spaceId: space._id, targetId: req.params.userId });
     pruneUnreadCounter(space, req.params.userId);
     await space.save();
 
     emitCommunityEvent({
       eventName: "community:memberRemoved",
-      payload: { spaceId: String(space._id), userId: String(req.params.userId) },
+      payload: { spaceId: String(space._id) },
       spaceId: String(space._id),
     });
 

@@ -26,6 +26,9 @@ const communityThreadSchema = new mongoose.Schema(
       ref: "User",
       required: true,
     },
+    categoryId: { type: mongoose.Schema.Types.ObjectId, ref: "CommunityCategory", default: null },
+    clientId: { type: String, maxlength: 80 },
+    editedAt: { type: Date },
     pinned: {
       type: Boolean,
       default: false,
@@ -50,6 +53,10 @@ const communityThreadSchema = new mongoose.Schema(
 
 communityThreadSchema.index({ spaceId: 1, createdAt: -1 });
 communityThreadSchema.index({ spaceId: 1, updatedAt: -1 });
+communityThreadSchema.index({ spaceId: 1, categoryId: 1, pinned: -1, lastActivityAt: -1, _id: -1 });
+communityThreadSchema.index({ spaceId: 1, author: 1, clientId: 1 }, {
+  unique: true, partialFilterExpression: { clientId: { $type: "string" } },
+});
 communityThreadSchema.index({ updatedAt: -1 });
 
 module.exports = mongoose.model("CommunityThread", communityThreadSchema);

@@ -11,10 +11,10 @@ const mode = requested[0];
 if (mode?.startsWith('--') && (!['--fast', '--full', '--mongo'].includes(mode) || requested.length !== 1)) {
   throw new Error('Use --fast, --full, --mongo, or a list of backend test files');
 }
-const mongo = 'integration/mongo-transactions.test.mjs';
+const mongo = new Set(['integration/mongo-transactions.test.mjs', 'community/platform-live.test.mjs', 'community/bootstrap.test.mjs']);
 const http = new Set([
   'http/character-combat-routes.test.mjs', 'http/combat-routes-and-resolution.test.mjs', 'http/shared-router-contracts.test.mjs',
-  'http/character-catalog-and-commands.test.mjs', 'squash/work.test.mjs', 'squash/access.test.mjs', mongo,
+  'http/character-catalog-and-commands.test.mjs', 'squash/work.test.mjs', 'squash/access.test.mjs', ...mongo,
 ]);
 const fast = new Set([
   'characters/attribute-modifiers.test.mjs', 'equipment/catalog-and-loadout.test.mjs', 'equipment/weapon-properties.test.mjs',
@@ -31,7 +31,7 @@ const available = readdirSync(testRoot, { recursive: true, withFileTypes: true }
   .filter(entry => entry.isFile() && entry.name.endsWith('.test.mjs'))
   .map(entry => relative(testRoot, join(entry.parentPath, entry.name)).replaceAll('\\', '/'))
   .sort();
-const selected = mode === '--mongo' ? [mongo] : mode === '--fast' ? [...fast] :
+const selected = mode === '--mongo' ? [...mongo] : mode === '--fast' ? [...fast] :
   !mode || mode === '--full' ? available : requested.map(path => path.replaceAll('\\', '/').replace(/^tests[/\\]/, ''));
 for (const file of new Set([...selected, ...fast, ...http, ...longest])) {
   if (!available.includes(file)) throw new Error('Unknown backend test file: ' + file);
@@ -46,7 +46,7 @@ const run = options => runProcess({ cwd, logs, ...options });
 
 async function testFile(file) {
   const result = await run({
-    name: file, timeout: file === mongo ? 150000 : 180000,
+    name: file, timeout: mongo.has(file) ? 150000 : 180000,
     args: ['--experimental-test-isolation=none', '--test', '--test-reporter=tap',
       '--test-timeout=' + (http.has(file) && !file.startsWith("squash/") ? 12000 : 120000), join('tests', file)],
   });

@@ -26,6 +26,8 @@ const communityMembershipSchema = new mongoose.Schema(
       default: "pending",
       index: true,
     },
+    mutedUntil: { type: Date, default: null },
+    suspendedUntil: { type: Date, default: null },
   },
   { timestamps: true }
 );

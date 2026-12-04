@@ -66,6 +66,7 @@ const communitySpaceSchema = new mongoose.Schema(
       default: Date.now,
       index: true,
     },
+    creativeSeedVersion: { type: Number, select: false },
   },
   { timestamps: true }
 );
