@@ -433,6 +433,11 @@ test("Squash work persists with membership, graph integrity, history and existin
     await request(work + "/" + source.id + "/comments", { method: "POST", body: { text: "Forbidden while archived" }, status: 409 });
     await request(work + "/" + source.id, { method: "DELETE", body: { version: archived.version, confirmNumber: source.number }, status: 409 });
     assert.equal((await archive(archived, false)).archivedAt, null);
+    const historical = await create({ title: "Historical Done", status: "done" });
+    const archivedHistory = await archive(historical, true);
+    await request(work + "/" + historical.id, {
+      method: "DELETE", body: { version: archivedHistory.version, confirmNumber: historical.number }, status: 409,
+    });
     const draft = await create({ title: "Disposable draft" });
     const inactive = await archive(draft, true);
     await request(work + "/" + draft.id, {

@@ -82,7 +82,8 @@ function registerLifecycle(router, { parse, mutate, acceptanceTransaction, event
       const item = items[index];
       if (item.removedAt && item.number === confirmNumber) return { unchangedTicket: {} };
       if (item.version !== version || item.number !== confirmNumber) throw new ConflictError("The ticket changed. Confirm the current ticket before deleting.");
-      if (!item.archivedAt || !isolatedLeaf(items, item) || item.comments.length || item.attachments.length ||
+      if (!item.archivedAt || item.status !== "backlog" || !isolatedLeaf(items, item) ||
+          item.comments.length || item.attachments.length ||
           item.prerequisiteIds.length || item.activity.some(entry => !["created", "cloned", "archived", "restored"].includes(entry.type))) {
         throw new ConflictError("Permanent deletion is available for archived draft tickets without history, evidence or relationships.");
       }
