@@ -1,9 +1,7 @@
 const bcrypt = require("bcryptjs");
-const jwt = require("jsonwebtoken");
 
 const User = require("../users/model");
 const { deriveDisplayName, sanitizeUser, sanitizeUserSettings } = require("../users/utils");
-const { JWT_SECRET } = require("../../config/env");
 const session = require("./session");
 
 const BadRequestError = require("../../core/errors/bad-request-error");
@@ -61,11 +59,8 @@ const login = (req, res, next) => {
         const token = await session.create(req,res,user);
         return res.send({ token, user: sanitizeUser(user), owner: session.owner(user._id) });
       }
-      const token = jwt.sign({ _id: user._id }, JWT_SECRET, {
-        expiresIn: "7d",
-      });
-
-      res.send({ token });
+      res.set("Cache-Control", "no-store");
+      res.send({ token: await session.issueCompatibility(user) });
     })
     .catch((err) => {
       if (err.message === "Incorrect email or password") {
@@ -194,6 +189,7 @@ const updateCurrentUserPassword = (req, res, next) => {
 
         return bcrypt.hash(newPassword, 10).then((hash) => {
           user.password = hash;
+          user.legacyTokensRevokedAt = new Date();
           return user.save();
         });
       })

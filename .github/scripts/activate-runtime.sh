@@ -21,7 +21,7 @@ restore() {
       mv "$stage/previous/$file" "$file"
     fi
   done
-  pm2 restart crossworld_backend
+  NODE_ENV=production pm2 restart crossworld_backend --update-env
   for i in $(seq 1 15); do
     if health; then
       pm2 save
@@ -41,6 +41,7 @@ case "$action" in
     pm2 describe crossworld_backend >/dev/null
     tar -xzf "$stage/backend-runtime.tgz" -C "$stage"
     node --check "$stage/src/app.js"
+    NODE_ENV=production node -e 'require(process.argv[1])' "$stage/src/config/env.js"
     node -e 'require.resolve("express", { paths: [process.argv[1]] })' "$stage"
     mkdir "$stage/previous"
     trap 'status=$?; if [[ "$status" != 0 ]]; then restore; fi; exit "$status"' EXIT
@@ -50,7 +51,7 @@ case "$action" in
       mv "$file" "$stage/previous/$file"
       mv "$stage/$file" "$file"
     done
-    pm2 restart crossworld_backend
+    NODE_ENV=production pm2 restart crossworld_backend --update-env
     for i in $(seq 1 15); do
       if health; then exit 0; fi
       sleep 2

@@ -2,7 +2,7 @@ const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const http = require("http");
 const express = require("express");
-const cors = require("cors");
+const corsMiddleware = require("./core/middleware/cors");
 const mongoose = require("mongoose");
 const { errors } = require("celebrate");
 const { Server } = require("socket.io");
@@ -22,13 +22,11 @@ const server = http.createServer(app);
 const io = new Server(server, {
   cors: {
     origin: true,
-    credentials: true,
+    credentials: false,
   },
 });
 
 void connectDB();
-
-const corsMiddleware = cors({ origin: true, credentials: true });
 
 app.use(requestLogger);
 app.use(corsMiddleware);

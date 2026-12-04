@@ -4,9 +4,11 @@ const { Joi } = require("celebrate");
 const multer = require("multer");
 const auth = require("../../../core/middleware/auth");
 const BadRequestError = require("../../../core/errors/bad-request-error");
+const ForbiddenError = require("../../../core/errors/forbidden-error");
 const ConflictError = require("../../../core/errors/conflict-error");
 const NotFoundError = require("../../../core/errors/not-found-error");
-const Project = require("../projects/model");
+const { access, permit, roleFor } = require("../access");
+const { addMember } = require("../projects/membership");
 const Bug = require("../bugs/model");
 const User = require("../../users/model");
 const { Graph, Attachment } = require("./model");
@@ -71,18 +73,19 @@ function parse(schema, input) {
 
 router.use(auth, async (req, res, next) => {
   const id = parse(objectId, req.params.projectId);
-  const user = req.user._id;
-  req.project = await Project.findOne({
-    _id: id,
-    $or: [{ owner: user }, { members: user }],
-  }).lean();
-  if (!req.project) throw new NotFoundError("Project not found");
-  res.set("Cache-Control", "private, no-cache");
+  const { project, role } = await access(id, req.user._id);
+  req.project = project;
+  req.projectRole = role;
+  res.set("Cache-Control", "no-store");
   next();
 });
 
 function memberIds(project) {
-  return new Set([project.owner, ...project.members].map(String));
+  return new Set([project.owner, ...project.members].map(String).filter(id => roleFor(project, id)));
+}
+
+function validateAssignment(project, id) {
+  if (id && !memberIds(project).has(id)) throw new BadRequestError("Assignee must be a project member");
 }
 
 function findItem(items, id) {
@@ -134,7 +137,7 @@ async function mutate(req, apply, validate) {
     const createOperations = (previous?.createOperations || []).filter(operation => operation.expiresAt > now);
     const result = await apply(items, { createOperations, now });
     if (result?.replayedTicket) return result.replayedTicket;
-    validateGraph(items, memberIds(project));
+    validateGraph(items);
     retainRevalidation(items, previousProjection, req);
     validate?.(items, result);
     // Leave room below MongoDB's BSON ceiling for storage overhead.
@@ -181,13 +184,20 @@ router.get("/", async (req, res) => {
   res.send({
     ...projectWork(graph?.items || []),
     actorId,
-    canAddMembers: String(req.project.owner) === String(req.user._id),
+    canAddMembers: req.projectRole === "owner",
+    role: req.projectRole,
     people: people.map(person => ({ id: String(person._id), name: person.name })),
   });
 });
 
 router.post("/", async (req, res) => {
+  permit(req.projectRole, "createWork");
   const input = parse(create, req.body);
+  if (req.projectRole === "worker" &&
+      (["sprint", "epic", "release", "milestone"].includes(input.type) ||
+       (input.assigneeId && input.assigneeId !== String(req.user._id)))) {
+    throw new ForbiddenError("Workers can create actionable work assigned to themselves or left unassigned.");
+  }
   const header = req.get("Idempotency-Key");
   const key = header === undefined ? null : parse(itemId.lowercase(), header);
   const actorId = String(req.user._id);
@@ -203,6 +213,7 @@ router.post("/", async (req, res) => {
       if (prior.hash !== hash) throw new ConflictError("This creation operation was already used with different ticket data.");
       return { replayedTicket: findItem(items, prior.itemId) };
     }
+    validateAssignment(req.project, input.assigneeId);
     await validateQa(req.project, input);
     const id = randomUUID();
     const created = { ...event(req, "created"), at: new Date(now).toISOString() };
@@ -218,20 +229,8 @@ router.post("/", async (req, res) => {
   res.status(201).send(result);
 });
 
-router.post("/members", async (req, res) => {
-  if (String(req.project.owner) !== String(req.user._id)) {
-    throw new NotFoundError("Project not found");
-  }
-  const { email } = parse(Joi.object({
-    email: Joi.string().trim().lowercase().email({ tlds: false }).required(),
-  }), req.body);
-  const person = await User.findOne({ email }, "name").lean();
-  if (!person) throw new NotFoundError("No Crossworld account was found for this email");
-  await Project.updateOne({ _id: req.project._id, owner: req.user._id }, {
-    $addToSet: { members: person._id },
-  });
-  res.send({ id: String(person._id), name: person.name });
-});
+router.post("/members", (req, res) => addMember(req, res, req.project._id, true));
+
 router.get("/:id", async (req, res) => {
   const graph = await Graph.findById(req.project._id).lean();
   const items = graph?.items || [];
@@ -240,6 +239,7 @@ router.get("/:id", async (req, res) => {
 });
 
 router.patch("/:id", async (req, res) => {
+  permit(req.projectRole, "editWork");
   const { version, revalidate, ...input } = parse(Joi.object({
     ...fields,
     revalidate: Joi.boolean().valid(true),
@@ -248,7 +248,16 @@ router.patch("/:id", async (req, res) => {
   let completing;
   const result = await mutate(req, async items => {
     const item = findItem(items, req.params.id);
+    if (req.projectRole === "worker") {
+      const planningFields = ["type", "assigneeId", "parentId", "sprintId", "qaBugId", "prerequisiteIds", "startDate", "dueDate"];
+      if (item.assigneeId !== String(req.user._id) ||
+        ["sprint", "epic", "release", "milestone"].includes(item.type) ||
+        planningFields.some(key => key in input && JSON.stringify(input[key]) !== JSON.stringify(item[key]))) {
+        throw new ForbiddenError("Workers can edit assigned actionable work. Project planning and assignment require an owner.");
+      }
+    }
     if (version !== item.version) throw new ConflictError("This item changed. Refresh before editing it again.");
+    if ("assigneeId" in input && input.assigneeId !== item.assigneeId) validateAssignment(req.project, input.assigneeId);
     completing = item.status !== "done" && input.status === "done";
     if (revalidate) {
       if (Object.keys(input).length || item.status !== "done" || !item.revalidationIds?.length) {
@@ -276,6 +285,7 @@ router.patch("/:id", async (req, res) => {
 });
 
 router.post("/:id/comments", async (req, res) => {
+  permit(req.projectRole, "comment");
   const { text } = parse(comment, req.body);
   const id = randomUUID();
   const entry = event(req, "commented");
@@ -291,6 +301,7 @@ router.post("/:id/comments", async (req, res) => {
 });
 
 router.post("/:id/attachments", (req, res, next) => {
+  permit(req.projectRole, "evidence");
   upload(req, res, error => next(error ? new BadRequestError("Upload one file up to 5 MiB") : undefined));
 }, async (req, res) => {
   if (!req.file) throw new BadRequestError("Choose a file");

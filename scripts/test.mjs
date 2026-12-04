@@ -14,7 +14,7 @@ if (mode?.startsWith('--') && (!['--fast', '--full', '--mongo'].includes(mode) |
 const mongo = 'integration/mongo-transactions.test.mjs';
 const http = new Set([
   'http/character-combat-routes.test.mjs', 'http/combat-routes-and-resolution.test.mjs', 'http/shared-router-contracts.test.mjs',
-  'http/character-catalog-and-commands.test.mjs', 'squash/work.test.mjs', mongo,
+  'http/character-catalog-and-commands.test.mjs', 'squash/work.test.mjs', 'squash/access.test.mjs', mongo,
 ]);
 const fast = new Set([
   'characters/attribute-modifiers.test.mjs', 'equipment/catalog-and-loadout.test.mjs', 'equipment/weapon-properties.test.mjs',
@@ -48,7 +48,7 @@ async function testFile(file) {
   const result = await run({
     name: file, timeout: file === mongo ? 150000 : 180000,
     args: ['--experimental-test-isolation=none', '--test', '--test-reporter=tap',
-      '--test-timeout=' + (http.has(file) ? 12000 : 120000), join('tests', file)],
+      '--test-timeout=' + (http.has(file) && !file.startsWith("squash/") ? 12000 : 120000), join('tests', file)],
   });
   recordTest(result);
 }

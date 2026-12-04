@@ -39,6 +39,10 @@ router.post("/session/logout", async (req, res) => {
   await session.logout(req, res);
   return res.sendStatus(204);
 });
+router.post("/token/logout", auth, async (req, res) => {
+  if (req.user.iss === "crossworld-session") await session.revokeToken(req.user);
+  res.set("Cache-Control", "no-store").sendStatus(204);
+});
 router.get("/session/launch", async (req, res) => {
   const { app, state } = req.query;
   if (!["ops", "career"].includes(app) || !session.isSecret(state)) return res.sendStatus(400);

@@ -14,6 +14,15 @@ const {
   updateProject, // ✅
 } = require("./controller");
 
+const membership = require("./membership");
+router.get("/:projectId/public", validateProjectIdParam, membership.publicProject);
+router.get("/:projectId/members", auth, membership.listMembers);
+router.post("/:projectId/members", auth, (req, res) => membership.addMember(req, res));
+router.patch("/:projectId/members/:memberId", auth, membership.editMember);
+router.delete("/:projectId/members/:memberId", auth, membership.editMember);
+router.get("/:projectId/access-history", auth, membership.history);
+router.patch("/:projectId/visibility", auth, membership.visibility);
+
 router.get("/", auth, getProjects);
 router.post("/", auth, validateCreateProject, createProject);
 

@@ -11,7 +11,7 @@ const parents = {
   sprint: [],
 };
 
-function validateGraph(items, members) {
+function validateGraph(items) {
   const byId = new Map(items.map(item => [item.id, item]));
   for (const item of items) {
     const parent = byId.get(item.parentId);
@@ -21,9 +21,6 @@ function validateGraph(items, members) {
     }
     if (item.sprintId && (item.type === "sprint" || byId.get(item.sprintId)?.type !== "sprint")) {
       throw new BadRequestError("Sprint must belong to this project");
-    }
-    if (item.assigneeId && !members.has(item.assigneeId)) {
-      throw new BadRequestError("Assignee must be a project member");
     }
     if (item.startDate && item.dueDate && item.startDate > item.dueDate) {
       throw new BadRequestError("Due date must be on or after the start date");

@@ -11,7 +11,7 @@ test('shared router preserves user, WTWR, Squash, Community and Pale Shelter HTT
   const owner='111111111111111111111111';
   const user={_id:owner,name:'Fixture User',email:'fixture@example.com',password:'hidden'};
   const items=[{name:'Coat',weather:'cold',owner}];
-  const projects=[{name:'Fixture Project',owner}];
+  const projects=[{name:'Fixture Project',owner,members:[owner]}];
   const plays=[{trackId:'fixture-track',count:2}];
   t.mock.method(require(modules+'users/model'),'findById',id=>{
     assert.equal(id,owner);
@@ -23,7 +23,7 @@ test('shared router preserves user, WTWR, Squash, Community and Pale Shelter HTT
   });
   t.mock.method(require(modules+'squash/projects/model'),'find',filter=>{
     assert.deepEqual(filter,{$or:[{owner},{members:owner}]});
-    return {sort:()=>({lean:async()=>projects})};
+    return {select:()=>({sort:()=>({lean:async()=>projects})})};
   });
   t.mock.method(require(modules+'community/models/CommunitySpace'),'find',filter=>{
     assert.deepEqual(filter,{visibility:'public'});
@@ -49,7 +49,7 @@ test('shared router preserves user, WTWR, Squash, Community and Pale Shelter HTT
   assert.equal(me.settings.theme,'default');
   assert.equal(me.password,undefined);
   for(const [route,expected,auth] of [
-    ['/wtwr/items',items,true],['/squash/projects',projects,true],
+    ['/wtwr/items',items,true],['/squash/projects',[{...projects[0],role:'owner',visibility:'private',publicSummary:''}],true],
     ['/community/spaces',[],false],['/paleshelter',plays,false],
   ]){
     const response=await fetch(base+route,auth?{headers}:{});

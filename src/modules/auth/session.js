@@ -35,9 +35,9 @@ function sessionCookie(req) {
   const value = matches.length === 1 && matches[0].slice(cookie.length + 1);
   return isSecret(value) ? value : null;
 }
-function sessionToken(userId, sid, audience) {
+function sessionToken(userId, sid, audience, expiresIn = audience === "api" ? "10m" : lifetime) {
   return jwt.sign({ _id: String(userId), sid }, JWT_SECRET, { algorithm: "HS256",
-    issuer: "crossworld-session", audience, expiresIn: audience === "api" ? "10m" : lifetime });
+    issuer: "crossworld-session", audience, expiresIn });
 }
 async function create(req, res, user) {
   const key = secret();
@@ -47,6 +47,17 @@ async function create(req, res, user) {
   res.cookie(cookie, key, { ...cookieConfig, maxAge: lifetime * 1000 });
   return sessionToken(session.userId, session._id, "api");
 }
+async function issueCompatibility(user) {
+  const session = await Session.create({
+    _id: hash(secret()), userId: user._id, expiresAt: new Date(Date.now() + lifetime * 1000),
+  });
+  return sessionToken(session.userId, session._id, "api", lifetime);
+}
+
+function revokeToken(claims) {
+  return Session.deleteOne({ _id: claims.sid, userId: claims._id, audience: { $exists: false } });
+}
+
 function find(req) {
   const key = sessionCookie(req);
   return key ? Session.findOne({ _id: hash(key), expiresAt: live(), audience: { $exists: false } }).lean() : null;
@@ -83,5 +94,5 @@ function revokeUser(userId) {
   return Session.deleteMany({ userId });
 }
 
-module.exports = { creative, apps, trustedRequest, isSecret, owner, active, create, find, logout, makeTicket, redeem, verifyService, revokeUser,
+module.exports = { creative, apps, trustedRequest, isSecret, owner, active, create, issueCompatibility, revokeToken, find, logout, makeTicket, redeem, verifyService, revokeUser,
   apiToken: (session) => sessionToken(session.userId, session._id, "api") };

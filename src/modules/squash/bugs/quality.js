@@ -1,5 +1,8 @@
-﻿const Bug = require("./model");
-const Project = require("../projects/model");
+const Bug = require("./model");
+const { access } = require("../access");
+const { Graph } = require("../work/model");
+const NotFoundError = require("../../../core/errors/not-found-error");
+const ForbiddenError = require("../../../core/errors/forbidden-error");
 
 const statusByState = {
   triage: "open", accepted: "open", assigned: "open", correction: "in_progress", retest: "in_progress",
@@ -20,9 +23,29 @@ function qualityProblem(previous, next, reason) {
   return null;
 }
 
-async function authorizedBug(bugId, account) {
+async function authorizedBug(bugId, account, action) {
   const bug = await Bug.findById(bugId).lean();
-  return bug && await Project.exists({ _id: bug.projectId, owner: account }) ? bug : null;
+  if (!bug) throw new NotFoundError("Defect not found");
+  await access(bug.projectId, account, action, "Defect not found");
+  return bug;
+}
+
+async function requireIndependentReview(bug, account) {
+  const graph = await Graph.findById(bug.projectId, "items").lean();
+  const actor = String(account);
+  const id = String(bug._id);
+  const implemented = String(bug.assignee) === actor ||
+    bug.quality?.history.some(entry => String(entry.actor) === actor &&
+      (entry.to === "correction" || (entry.from === "correction" && entry.to === "retest"))) ||
+    graph?.items.some(item => {
+      const linked = item.qaBugId === id || item.activity.some(event =>
+        [event.changes?.qaBugId?.from, event.changes?.qaBugId?.to].includes(id));
+      return linked && (item.assigneeId === actor || item.activity.some(event =>
+        (event.actorId === actor && (event.changes?.description || event.changes?.criteria ||
+          ["in_progress", "done"].includes(event.changes?.status?.to))) ||
+        event.changes?.assigneeId?.from === actor));
+    });
+  if (implemented) throw new ForbiddenError("Independent QA requires a reviewer who did not implement this correction.");
 }
 
 function qualityView(bug) {
@@ -33,8 +56,8 @@ function qualityView(bug) {
 
 async function getQuality(req, res, next) {
   try {
-    const bug = await authorizedBug(req.params.bugId, req.user._id);
-    return bug ? res.json(qualityView(bug)) : res.status(404).json({ message: "Defect unavailable to this project owner." });
+    const bug = await authorizedBug(req.params.bugId, req.user._id, "readQuality");
+    return res.json(qualityView(bug));
   } catch (error) {
     return next(error);
   }
@@ -43,12 +66,10 @@ async function getQuality(req, res, next) {
 async function updateQuality(req, res, next) {
   try {
     const account = req.user._id;
-    const bug = await authorizedBug(req.params.bugId, account);
-    if (!bug) {
-      return res.status(404).json({ message: "Defect unavailable to this project owner." });
-    }
+    const bug = await authorizedBug(req.params.bugId, account, "reviewDefect");
     const { state, severity, priority, revision, reason = "" } = req.body;
     const previous = bug.quality?.state || stateByStatus[bug.status];
+    if (["verified", "closed"].includes(state)) await requireIndependentReview(bug, account);
     const problem = qualityProblem(previous, state, reason);
     if (problem) return res.status(400).json({ message: problem });
     if ((bug.quality?.revision || 0) !== revision) return res.status(409).json({ message: "Defect changed. Refresh and retry." });

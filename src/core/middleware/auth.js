@@ -1,6 +1,7 @@
 const jwt = require("jsonwebtoken");
 const { JWT_SECRET } = require("../../config/env");
 const UnauthorizedError = require("../errors/unauthorized-error");
+const User = require("../../modules/users/model");
 const session = require("../../modules/auth/session");
 
 module.exports = async (req, res, next) => {
@@ -14,9 +15,21 @@ module.exports = async (req, res, next) => {
 
   try {
     req.user = jwt.verify(token, JWT_SECRET, { algorithms: ["HS256"] });
-    if (req.user.iss === "crossworld-session" &&
-      (req.user.aud !== "api" || !await session.active(req.user._id, req.user.sid))) {
-      return next(new UnauthorizedError("Authorization required"));
+    if (!/^[0-9a-f]{24}$/i.test(String(req.user._id))) throw new Error("Invalid actor");
+    if (req.user.iss === "crossworld-session") {
+      if (req.user.aud !== "api" || !await session.active(req.user._id, req.user.sid)) throw new Error("Inactive session");
+    } else {
+      const { iss, aud, sid, iat, exp } = req.user;
+      const maxLifetime = 7 * 24 * 60 * 60;
+      const invalidLifetime = !Number.isInteger(iat) || !Number.isInteger(exp) || exp - iat > maxLifetime ||
+        iat > Date.now() / 1000 + 30;
+      if (iss || aud || sid || (process.env.NODE_ENV === "production" && invalidLifetime)) throw new Error("Invalid legacy token");
+      if (process.env.NODE_ENV === "production") {
+        const user = await User.findById(req.user._id).select("+legacyTokensRevokedAt").lean();
+        if (!user || (user.legacyTokensRevokedAt && iat <= Math.floor(user.legacyTokensRevokedAt.getTime() / 1000))) {
+          throw new Error("Inactive legacy token");
+        }
+      }
     }
   } catch {
     return next(new UnauthorizedError("Authorization required"));

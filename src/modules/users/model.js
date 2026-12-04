@@ -83,6 +83,7 @@ const userSchema = new mongoose.Schema(
         message: "Email must be a valid email",
       },
     },
+    legacyTokensRevokedAt: { type: Date, select: false },
     password: {
       type: String,
       required: true,

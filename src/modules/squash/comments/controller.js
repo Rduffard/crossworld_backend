@@ -1,16 +1,16 @@
 const mongoose = require("mongoose");
 const Comment = require("./model");
 const Bug = require("../bugs/model");
-const Project = require("../projects/model");
+const { access } = require("../access");
 
 const BadRequestError = require("../../../core/errors/bad-request-error");
 const ForbiddenError = require("../../../core/errors/forbidden-error");
 const NotFoundError = require("../../../core/errors/not-found-error");
 
-async function requireBugAccess(userId, bugId) {
+async function requireBugAccess(userId, bugId, action, unavailable = "Defect not found") {
   const bug = await Bug.findById(bugId).select("projectId").lean();
-  const access = bug && await Project.exists({ _id: bug.projectId, $or: [{ owner: userId }, { members: userId }] });
-  if (!access) throw new NotFoundError("Defect not found");
+  if (!bug) throw new NotFoundError(unavailable);
+  await access(bug.projectId, userId, action, unavailable);
 }
 
 /**
@@ -60,7 +60,7 @@ const createComment = async (req, res, next) => {
       throw new BadRequestError("Comment text is required");
     }
 
-    await requireBugAccess(req.user._id, bugId);
+    await requireBugAccess(req.user._id, bugId, "comment");
     const safeAttachments = Array.isArray(attachments)
       ? attachments
           .filter((u) => typeof u === "string")
@@ -107,7 +107,7 @@ const deleteComment = async (req, res, next) => {
       throw new NotFoundError("Comment not found");
     }
 
-    await requireBugAccess(req.user._id, comment.bugId);
+    await requireBugAccess(req.user._id, comment.bugId, "comment", "Comment not found");
     if (String(comment.author) !== String(req.user._id)) {
       throw new ForbiddenError("You can only delete your own comments");
     }
