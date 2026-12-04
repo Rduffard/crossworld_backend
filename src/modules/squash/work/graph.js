@@ -83,12 +83,14 @@ function completionGraph(items, byId) {
   return { scope, applicable, dependencies, sprintIds };
 }
 
-function projectWork(items) {
+function projectWork(items, policy) {
   const byId = new Map(items.map(item => [item.id, item]));
   const { scope, applicable, sprintIds } = completionGraph(items, byId);
   const completion = new Map();
   const leaves = new Map();
   const visiting = new Set();
+  const ownRequirements = item => Boolean(policy?.revision && item.workflow?.kind !== "feature" && (item.criteria?.length || item.qaBugId));
+  const ownUnit = item => ownRequirements(item) || (!scope.get(item.id).length && !planning.has(item.type));
 
   function complete(item) {
     if (!item || visiting.has(item.id)) return false;
@@ -98,8 +100,8 @@ function projectWork(items) {
     const applicableWork = descendants.filter(entry => units(entry).size);
     const done = !item.revalidationIds?.length &&
       applicable.get(item.id).every(id => complete(byId.get(id))) &&
-      (descendants.length ? applicableWork.length > 0 && applicableWork.every(complete)
-        : !planning.has(item.type) && item.status === "done");
+      (applicableWork.length > 0 || ownUnit(item)) && applicableWork.every(complete) &&
+      (!ownUnit(item) || item.status === "done");
     visiting.delete(item.id);
     completion.set(item.id, done);
     return done;
@@ -108,8 +110,9 @@ function projectWork(items) {
   function units(item) {
     if (leaves.has(item.id)) return leaves.get(item.id);
     const descendants = scope.get(item.id);
-    const result = descendants.length ? new Set(descendants.flatMap(entry => [...units(entry)]))
-      : new Set(planning.has(item.type) ? [] : [item]);
+    const result = item.workflow?.kind === "feature" ? new Set([item])
+      : new Set(descendants.flatMap(entry => [...units(entry)]));
+    if (ownUnit(item)) result.add(item);
     leaves.set(item.id, result);
     return result;
   }
@@ -125,18 +128,23 @@ function projectWork(items) {
     return { done: verified.length, total: entries.size };
   }
 
-  const projected = items.map(({ activity, comments, ...item }) => {
-    const waitingOn = applicable.get(item.id).filter(id => !complete(byId.get(id)));
+  const projected = items.map(({ activity, comments, claim, ...item }) => {
+    const dependencies = ownRequirements(item)
+      ? [...new Set([...applicable.get(item.id), ...scope.get(item.id).filter(entry => units(entry).size).map(entry => entry.id)])]
+      : applicable.get(item.id);
+    const waitingOn = dependencies.filter(id => !complete(byId.get(id)));
     const revalidationIds = [...new Set([...(item.revalidationIds || []),
       ...(item.status === "done" ? waitingOn : [])])];
     return {
       ...item,
-      progress: totals(units(item)),
+      claim: claim ? { expiresAt: claim.expiresAt } : null,
+      progress: totals(item.workflow?.kind === "feature"
+        ? new Set(scope.get(item.id).flatMap(entry => [...units(entry)])) : units(item)),
       complete: complete(item),
       waitingOn,
       revalidationIds,
       sprintIds: sprintIds.get(item.id),
-      automaticCompletion: planning.has(item.type) || scope.get(item.id).length > 0,
+      automaticCompletion: !ownUnit(byId.get(item.id)),
       readyToStart: item.status === "ready" && !waitingOn.length && !complete(item),
       commentCount: comments.length,
       activityCount: activity.length,

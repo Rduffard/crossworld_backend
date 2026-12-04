@@ -219,4 +219,185 @@ test("Squash work persists with membership, graph integrity, history and existin
     }
     assert.equal((await request(root + "/" + first.id)).id, first.id);
   });
+  await t.test("Configured verification is permissioned, versioned, and drives acceptance and rollups", async () => {
+    async function fixture(verification, acceptance, role) {
+      const created = await request("/projects", { method: "POST", body: { name: "Policy fixture" }, status: 201 });
+      const base = "/projects/" + created._id;
+      const work = base + "/work";
+      const policy = base + "/verification-policy";
+      if (role) await request(base + "/members", { method: "POST", body: { email: member.email, role } });
+      else assert.equal((await request(policy)).policy.revision, 0);
+      const settings = { verification, acceptance, revision: 0 };
+      if (role) await request(policy, { method: "PATCH", body: settings, user: member, status: 403 });
+      await request(policy, { method: "PATCH", body: settings, user: outsider, status: 404 });
+      assert.equal((await request(policy, { method: "PATCH", body: settings })).revision, 1);
+      assert.equal((await request(policy)).history[0].actorId, String(owner._id));
+      const make = (data, status = 201) => request(work, { method: "POST", body: data, status });
+      const post = (item, action, body, options) => request(work + "/" + item.id + "/" + action, {
+        method: "POST", body: { version: item.version, ...body }, ...options,
+      });
+      const get = item => request(work + "/" + item.id);
+      return { base, work, policy, make, post, get };
+    }
+
+    const evidence = (result = "pass") => ({
+      operationId: randomUUID(), testedRevision: "fixture-revision", functionalResult: result,
+      evidence: "Manual functional fixture check", automatedEvidence: "Fixture regression passed",
+      results: [{ result, evidence: "Observed fixture result" }],
+    });
+    const criterion = [{ text: "The functional check passes", done: false }];
+    const solo = await fixture("self_permitted", "automatic");
+    const release = await solo.make({ title: "Release", type: "release" });
+    const start = await solo.make({ title: "First check", status: "review", parentId: release.id, criteria: criterion });
+    const next = await solo.make({ title: "Dependent check", status: "review", parentId: release.id, criteria: criterion, prerequisiteIds: [start.id] });
+    await solo.make({ title: "Bypass", status: "done" }, 409);
+    await request(solo.work + "/" + start.id, {
+      method: "PATCH", body: { version: start.version, status: "done" }, status: 409,
+    });
+    const pending = await solo.post(next, "verification", evidence());
+    assert.equal(pending.status, "review");
+    const failed = await solo.post(start, "verification", evidence("fail"));
+    assert.equal(failed.status, "review");
+    assert.equal((await solo.get(start)).verification.outcome, "fail");
+    const passing = evidence();
+    const completions = await Promise.all([
+      solo.post(failed, "verification", passing),
+      solo.post(failed, "verification", passing),
+    ]);
+    assert.ok(completions.every(item => item.status === "done"));
+    const accepted = await solo.get(start);
+    assert.equal(accepted.activity.filter(entry => entry.type === "accepted").length, 1);
+    assert.equal(accepted.verification.actorId, String(owner._id));
+    assert.equal(accepted.verification.method, "self_verification");
+    assert.deepEqual((await solo.get(release)).progress, { done: 2, total: 2 });
+    assert.equal((await solo.get(next)).status, "done");
+    await request(solo.work + "/" + start.id, { method: "PATCH", body: { version: accepted.version, status: "in_progress" } });
+    assert.equal((await solo.get(next)).complete, false);
+
+    const collaborative = await fixture("self_permitted", "automatic", "worker");
+    const work = await collaborative.make({
+      title: "Assigned worker check", assigneeId: String(member._id), status: "review", criteria: criterion,
+    });
+    assert.equal((await collaborative.post(work, "verification", evidence(), { user: member })).status, "done");
+    await request(collaborative.work + "/" + start.id, { user: member, status: 404 });
+
+    const strict = await fixture("independent", "automatic", "qa");
+    const strictWork = await strict.make({ title: "Independent check", status: "review", criteria: criterion });
+    await strict.post(strictWork, "verification", evidence(), { status: 403 });
+    assert.equal((await strict.post(strictWork, "verification", evidence(), { user: member })).status, "done");
+    assert.equal((await strict.get(strictWork)).verification.method, "independent_qa");
+
+    const manual = await fixture("self_permitted", "owner", "worker");
+    const manualWork = await manual.make({
+      title: "Manual gate", assigneeId: String(member._id), status: "review", criteria: criterion,
+    });
+    const verified = await manual.post(manualWork, "verification", evidence(), { user: member });
+    assert.equal(verified.status, "review");
+    await manual.post(verified, "acceptance", {}, { user: member, status: 403 });
+    assert.equal((await manual.post(verified, "acceptance", {})).status, "done");
+
+    const both = await fixture("independent", "owner", "qa");
+    const gated = await both.make({ title: "Both gates", status: "review", criteria: criterion });
+    await both.post(gated, "acceptance", {}, { status: 409 });
+    const review = await both.post(gated, "verification", evidence(), { user: member });
+    await request(both.base + "/members/" + member._id, { method: "DELETE" });
+    await both.post(review, "verification", evidence(), { user: member, status: 404 });
+    await both.post(review, "acceptance", {}, { status: 409 });
+    await request(both.policy, { method: "PATCH", body: { verification: "self_permitted", acceptance: "automatic", revision: 1 } });
+    assert.equal((await both.get(gated)).status, "review");
+    assert.equal((await both.get(gated)).verification, null);
+    assert.equal((await request(both.policy)).history.length, 2);
+    assert.equal((await both.post(review, "verification", evidence())).status, "done");
+
+    const bug = await request("/bugs", {
+      method: "POST", body: { projectId: solo.base.split("/").at(-1), title: "Blocking defect", assignee: String(owner._id) }, status: 201,
+    });
+    const linked = await solo.make({ title: "Linked correction", type: "bug", status: "review", qaBugId: bug._id, criteria: criterion });
+    assert.equal((await solo.post(linked, "verification", evidence())).status, "review");
+    let revision = 0;
+    for (const state of ["accepted", "assigned", "correction", "retest", "verified"]) {
+      const quality = await request("/bugs/" + bug._id + "/quality", {
+        method: "PATCH", body: { state, revision, severity: "major", priority: "high", reason: "Retest fixture", testedRevision: "fixture-revision" },
+      });
+      revision = quality.revision;
+      if (state === "verified") assert.equal(quality.history.at(-1).method, "self_verification");
+    }
+    const retested = await solo.get(linked);
+    assert.equal(retested.status, "review");
+    assert.equal((await solo.post(retested, "verification", evidence())).status, "done");
+
+    const featureRelease = await solo.make({ title: "Workflow release", type: "release" });
+    const feature = await solo.make({ title: "Workflow feature", type: "story", parentId: featureRelease.id, criteria: criterion });
+    const template = {
+      engineering: { title: "Implement feature", assigneeId: String(owner._id), priority: "high" },
+      qa: { title: "Verify feature", assigneeId: String(owner._id), priority: "critical" },
+    };
+    const put = (fixture, body) => request(fixture.work + "/templates/feature", { method: "PUT", body });
+    assert.equal((await put(solo, template)).version, 1);
+    assert.equal((await put(solo, template)).version, 1);
+    const applied = await solo.post(feature, "template", { template: "feature" });
+    assert.deepEqual((await solo.post(feature, "template", { template: "feature" })).workflow, applied.workflow);
+    const eligible = () => request(solo.work + "/eligible");
+    assert.deepEqual((await eligible()).map(item => item.workflow.kind), ["engineering"]);
+    const engineering = (await eligible())[0];
+    const claimId = randomUUID();
+    const competing = await Promise.allSettled([
+      solo.post(engineering, "claim", { claimId }, { body: { claimId } }),
+      solo.post(engineering, "claim", { claimId }, { body: { claimId } }),
+    ]);
+    assert.ok(competing.every(result => result.status === "fulfilled"));
+    const claimed = competing[0].value;
+    await solo.post(engineering, "claim", {}, { body: { claimId: randomUUID() }, status: 409 });
+    const deliver = (item, revision) => solo.post(item, "delivery", {
+      claimId: item.claim.id, testedRevision: revision, evidence: "Implementation and developer tests complete",
+    });
+    assert.equal((await deliver(claimed, "first")).status, "done");
+    assert.equal((await solo.get(feature)).complete, false);
+    const claim = item => solo.post(item, "claim", {}, { body: { claimId: randomUUID() } });
+    const qa = await claim((await eligible()).find(item => item.workflow.kind === "qa"));
+    const failedQa = await solo.post(qa, "verification", {
+      ...evidence("fail"), testedRevision: "first", claimId: qa.claim.id,
+      defect: { title: "Feature defect", reproduction: "Run acceptance check and observe failure." },
+    });
+    assert.ok(failedQa.workflow.defectId);
+    assert.equal((await solo.get(feature)).complete, false);
+    assert.deepEqual((await eligible()).map(item => item.workflow.kind), ["correction"]);
+    const correction = await claim((await eligible())[0]);
+    const delivered = await deliver(correction, "fixed");
+    assert.equal(delivered.workflow.defectId, failedQa.workflow.defectId);
+    assert.deepEqual((await eligible()).map(item => item.workflow.kind), ["qa"]);
+    const retest = await claim((await eligible())[0]);
+    await solo.post(retest, "verification", {
+      ...evidence(), testedRevision: "first", claimId: retest.claim.id,
+    }, { status: 409 });
+    const passed = await solo.post(retest, "verification", {
+      ...evidence(), testedRevision: "fixed", claimId: retest.claim.id,
+    });
+    assert.equal(passed.status, "done");
+    assert.equal((await solo.get(retest)).verification.method, "self_verification");
+    assert.equal((await solo.get(feature)).complete, true);
+    assert.equal((await solo.get(featureRelease)).complete, true);
+    const defectRecord = await request("/bugs/" + failedQa.workflow.defectId + "/quality");
+    assert.deepEqual(defectRecord.history.map(entry => entry.to), ["assigned", "retest", "verified"]);
+    assert.deepEqual(await eligible(), []);
+
+    await request(strict.work + "/templates/feature", { method: "PUT", body: template, status: 409 });
+    await put(strict, { ...template, qa: { ...template.qa, assigneeId: String(member._id) } });
+    const strictFeature = await strict.make({ title: "Strict workflow feature", type: "story", criteria: criterion });
+    const strictApplied = await strict.post(strictFeature, "template", { template: "feature" });
+    const strictEngineering = await strict.get({ id: strictApplied.workflow.engineeringId });
+    const strictClaim = await strict.post(strictEngineering, "claim", {}, { body: { claimId: randomUUID() } });
+    await strict.post(strictClaim, "delivery", { claimId: strictClaim.claim.id, testedRevision: "strict", evidence: "Engineering complete" });
+    const strictQa = await strict.get({ id: strictApplied.workflow.qaId });
+    await strict.post(strictQa, "claim", {}, { body: { claimId: randomUUID() }, status: 409 });
+    const reviewerClaim = await strict.post(strictQa, "claim", {}, { user: member, body: { claimId: randomUUID() } });
+    const reviewed = await strict.post(reviewerClaim, "verification", {
+      ...evidence(), testedRevision: "strict", claimId: reviewerClaim.claim.id,
+    }, { user: member });
+    assert.equal(reviewed.status, "done");
+    assert.equal((await strict.get(strictQa)).verification.method, "independent_qa");
+    await request(strict.work + "/eligible", { user: outsider, status: 404 });
+
+  });
+
 });

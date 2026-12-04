@@ -42,6 +42,7 @@ const projectSchema = new mongoose.Schema(
     visibility: { type: String, enum: ["private", "public"], default: "private" },
     publicSummary: { type: String, maxlength: 1000, default: "" },
     memberRoles: { type: mongoose.Schema.Types.Mixed, default: undefined },
+    verificationFence: Number,
     accessRevision: { type: Number, default: 0 },
     accessHistory: [{ _id: false, actor: mongoose.Schema.Types.ObjectId, member: mongoose.Schema.Types.ObjectId,
       from: String, to: String, action: String, at: Date }],

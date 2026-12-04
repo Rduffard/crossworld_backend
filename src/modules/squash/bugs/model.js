@@ -26,6 +26,8 @@ const bugSchema = new mongoose.Schema(
       default: "medium",
     },
 
+    workflowQaId: String,
+    acceptanceFence: Number,
     quality: {
       type: new mongoose.Schema({
         state: { type: String },
@@ -33,6 +35,7 @@ const bugSchema = new mongoose.Schema(
         revision: { type: Number, min: 1 },
         history: [{ _id: false, actor: mongoose.Schema.Types.ObjectId, from: String, to: String,
           severity: String, priority: String, reason: String, at: Date,
+          method: String, testedRevision: String, policy: mongoose.Schema.Types.Mixed,
           previousAssignee: mongoose.Schema.Types.ObjectId }],
       }, { _id: false }),
       default: undefined,

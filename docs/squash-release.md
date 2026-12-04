@@ -75,3 +75,78 @@ replay after the known window has elapsed.
 4. Code rollback leaves MongoDB data in place. Use the disposable drill to
    verify backup recovery mechanics. Production data recovery requires a
    separate operational decision and a verified recovery point.
+
+## Verification policy
+
+Owners configure Verification in Project settings. Verification and acceptance
+are independent dimensions. Solo / Autonomous selects self-verification and
+automatic acceptance. Collaborative selects self-verification and explicit owner
+acceptance. Strict Independent QA selects distinct review and explicit owner
+acceptance. Owners can choose independent QA with automatic acceptance directly.
+
+Existing projects without a saved policy retain their current Work and defect
+behavior. Saving a policy activates the structured Work review workflow. No
+data migration rewrites completed tickets, evidence, or previous defect retests.
+Every saved policy has a version and a project history entry with the owner,
+timestamp, and previous and new configurations. Work in Review needs verification
+under the current policy version. This preserves earlier records for audit.
+
+Send functional findings to POST /projects/:projectId/work/:id/verification
+with the current item version, a UUIDv4 operationId, testedRevision, evidence,
+functionalResult, and one result and evidence entry per current criterion in
+order. Supply automatedEvidence separately when applicable. A functional failure
+or any failed criterion leaves the item in Review. Retry an ambiguous submission
+with the same operation ID and payload. For explicit acceptance the project
+owner sends the current item version to POST /projects/:projectId/work/:id/acceptance.
+Automatic acceptance runs in the verification transaction and completes eligible
+dependent reviews in dependency order. An unresolved linked QA defect blocks
+acceptance. A defect retest can clear that blocker, and Work still requires its
+own valid functional verification. Reopening a linked defect or prerequisite
+invalidates active completion while preserving the historical activity entries.
+
+The configured review and acceptance path uses MongoDB transactions with the
+project membership document, the Work graph and any linked defect involved in
+acceptance. Use a MongoDB replica set for these transitions.
+
+## Engineering and QA workflow templates
+
+Save a template in Project settings and apply it to an open story, task or bug.
+Squash creates two independent assignments and copies the feature's criteria
+to QA. The feature retains its identity, history, prerequisites and criteria.
+Its release counts the feature as one unit, and the feature shows its own
+assignment progress. Updating a template affects subsequent applications.
+The same template applied again returns the existing feature and assignments.
+
+Worker API paths are relative to /squash/projects/:projectId/work:
+
+- PUT /templates/:key saves owner-controlled engineering and qa assignments.
+  Each contains title, description (optional), assigneeId, and priority.
+- POST /:id/template accepts template and the feature version.
+- GET /eligible returns the caller's eligible assignments by priority and
+  ticket number. Squash checks prerequisites, workflow status, project roles,
+  the current QA policy and live claims. The feature's Engineering assignment
+  unlocks QA only after delivery.
+- POST /:id/claim accepts a caller-generated UUIDv4 claimId and returns the
+  updated item version. A claim lasts 15 minutes. Reuse the same ID after an
+  ambiguous response. After expiration, issue a fresh claim. Concurrent claims
+  with another ID conflict while the first is active.
+- POST /:id/delivery accepts claimId, version, testedRevision and evidence.
+  Engineering submits its implementation and developer test evidence here.
+  Completion unlocks QA and records delivery history.
+- POST /:id/verification additionally accepts claimId for a workflow QA
+  assignment. Use the revision delivered by Engineering. On failure include
+  defect with title and reproduction. Squash saves the failure, creates or
+  updates its defect, assigns a correction to Engineering and adds the
+  correction prerequisite to QA in one transaction. A missing Engineering
+  assignee leaves a visible unassigned correction for the project owner to
+  route. A delivered correction unlocks QA retesting. A passing retest records
+  the findings and resolves the linked defect. Project policy determines
+  automatic or explicit acceptance of the QA assignment.
+- Standalone ready work remains claimable and continues through its own
+  configured verification workflow.
+
+Engineering delivery and QA verification are recorded separately. A distinct
+authorized reviewer is required under independent QA. Same-account QA uses
+the self-verification method. Feature and release completion is recalculated
+from assignments and prerequisites. Bug quality changes for workflow-managed
+defects are made through the linked assignments.

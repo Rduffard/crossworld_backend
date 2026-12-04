@@ -20,6 +20,7 @@ router.patch("/:bugId/quality", auth, celebrate({
     priority: Joi.string().valid("low", "medium", "high", "critical").required(),
     revision: Joi.number().integer().min(0).required(),
     assignee: Joi.string().hex().length(24).allow(null),
+    testedRevision: Joi.string().trim().min(1).max(300),
     reason: Joi.string().trim().max(2000).allow("").optional(),
   }),
 }), updateQuality);

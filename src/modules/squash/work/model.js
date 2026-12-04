@@ -6,6 +6,9 @@ const graph = new mongoose.Schema({
   _id: mongoose.Schema.Types.ObjectId,
   revision: { type: Number, required: true },
   items: { type: [mongoose.Schema.Types.Mixed], required: true },
+  workflowTemplates: mongoose.Schema.Types.Mixed,
+  policy: mongoose.Schema.Types.Mixed,
+  policyHistory: { type: [mongoose.Schema.Types.Mixed], default: undefined },
   createOperations: { type: [mongoose.Schema.Types.Mixed], default: undefined },
 }, { versionKey: false });
 

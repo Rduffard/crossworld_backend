@@ -14,6 +14,10 @@ const {
   updateProject, // ✅
 } = require("./controller");
 
+const { getPolicy, setPolicy } = require("./verification");
+router.get("/:projectId/verification-policy", auth, getPolicy);
+router.patch("/:projectId/verification-policy", auth, setPolicy);
+
 const membership = require("./membership");
 router.get("/:projectId/public", validateProjectIdParam, membership.publicProject);
 router.get("/:projectId/members", auth, membership.listMembers);
