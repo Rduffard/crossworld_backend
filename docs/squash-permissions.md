@@ -46,6 +46,14 @@ correction activity and current or historical linked work provide the
 available implementation provenance. Off-system historical contributions
 without corresponding records still require human review.
 
+Eligible defect assignees are existing accounts with the project owner or
+worker role. An explicit null clears the assignment. Only owner and QA
+reviewer actors can create defects or edit them through the quality API.
+Assignment changes follow the same quality revision check and retain prior
+assignees for independent review. Membership changes preserve existing
+defect assignments. Reads include a display name for current project
+members with a live account.
+
 ## Publication and existing records
 
 Missing visibility means private. The owner must explicitly confirm public

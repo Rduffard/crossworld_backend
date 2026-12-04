@@ -116,6 +116,13 @@ test("Squash role isolation, publication, revocation and independent QA", async 
   await call(download, { token: outsider, status: 404 });
   await call(download, { status: 401 });
 
+  await call(root, { token: owner, method: "PATCH", body: { repoFullName: "fixture/repository" } });
+  await call(root, { token: worker, method: "PATCH", body: { repoFullName: null }, status: 403 });
+  const unlinked = await json(root, { token: owner, method: "PATCH",
+    body: { description: "Combined metadata update", repoFullName: "" } });
+  assert.equal(unlinked.description, "Combined metadata update");
+  assert.equal((await json(root, { token: owner })).repoFullName, undefined);
+
   const bugs = "/squash/bugs";
   const defectData = { title: "Private correction", projectId: project._id, assignee: users[0]._id };
   await call(bugs, { token: worker, method: "POST", body: defectData, status: 403 });
@@ -143,6 +150,14 @@ test("Squash role isolation, publication, revocation and independent QA", async 
   }
   await transition("verified", 4, owner, 403);
   assert.equal((await transition("verified", 4, current)).state, "verified");
+  const cleared = await json(quality, { token: current, method: "PATCH",
+    body: { state: "verified", priority: "medium", severity: "major", revision: 5, assignee: null } });
+  assert.equal(cleared.revision, 6);
+  const updatedDefect = (await json(bugs, { token: reviewer }))[0];
+  assert.equal(updatedDefect.assignee, null);
+  assert.equal(updatedDefect.assigneeName, null);
+  await transition("closed", 6, owner, 403);
+
   const comments = "/squash/comments";
   await call(comments, { token: viewer, method: "POST", body: { bugId: defect._id, text: "Denied" }, status: 403 });
   const note = await json(comments, { token: reviewer, method: "POST", body: { bugId: defect._id, text: "QA evidence" }, status: 201 });
