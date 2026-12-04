@@ -14,6 +14,16 @@ const parents = {
 function validateGraph(items) {
   const byId = new Map(items.map(item => [item.id, item]));
   for (const item of items) {
+    const seen = new Set([item.id]);
+    for (let id = item.parentId; id; id = byId.get(id)?.parentId) {
+      if (seen.has(id)) throw new BadRequestError("Circular hierarchy is not allowed");
+      seen.add(id);
+    }
+    const testingTask = byId.get(item.testingTaskId);
+    if (item.testingTaskId && (item.type !== "bug" || testingTask?.discipline !== "qa" ||
+      (testingTask.type === "bug" || planning.has(testingTask.type)) || testingTask.archivedAt)) {
+      throw new BadRequestError("Choose an active QA testing task in this project");
+    }
     const parent = byId.get(item.parentId);
     if ((item.parentId && (parent?.archivedAt || !parents[item.type]?.includes(parent?.type))) ||
         (item.type === "subtask" && !parent)) {
@@ -58,6 +68,12 @@ const planning = new Set(["milestone", "release", "epic", "sprint"]);
 function completionGraph(items, byId) {
   const children = groupChildren(items);
   const members = new Map();
+  const defects = new Map();
+  for (const item of items) {
+    if (!item.testingTaskId || item.archivedAt || item.removedAt || item.status === "rejected") continue;
+    if (!defects.has(item.testingTaskId)) defects.set(item.testingTaskId, []);
+    defects.get(item.testingTaskId).push(item.id);
+  }
   for (const item of items) {
     if (item.archivedAt || item.removedAt || item.type === "sprint" || !item.sprintId) continue;
     if (!members.has(item.sprintId)) members.set(item.sprintId, []);
@@ -70,7 +86,7 @@ function completionGraph(items, byId) {
   for (const item of items) {
     const entries = item.type === "sprint" ? members.get(item.id) : children.get(item.id);
     scope.set(item.id, entries || []);
-    const prerequisites = new Set();
+    const prerequisites = new Set(defects.get(item.id));
     const sprints = new Set();
     for (let ancestor = item; ancestor; ancestor = byId.get(ancestor.parentId)) {
       for (const id of ancestor.prerequisiteIds) prerequisites.add(id);
@@ -84,15 +100,14 @@ function completionGraph(items, byId) {
   return { scope, applicable, dependencies, sprintIds };
 }
 
-function projectWork(items, policy) {
+function projectWork(items) {
   const byId = new Map(items.map(item => [item.id, item]));
   const { scope, applicable, sprintIds } = completionGraph(items, byId);
   const completion = new Map();
   const leaves = new Map();
   const visiting = new Set();
-  const ownRequirements = item => Boolean(policy?.revision && item.workflow?.kind !== "feature" && (item.criteria?.length || item.qaBugId));
   const ownUnit = item => !item.archivedAt && !item.removedAt &&
-    (ownRequirements(item) || (!scope.get(item.id).length && !planning.has(item.type)));
+    (item.type === "bug" || (!scope.get(item.id).length && !planning.has(item.type)));
 
   function complete(item) {
     if (!item || item.archivedAt || item.removedAt || visiting.has(item.id)) return false;
@@ -103,7 +118,7 @@ function projectWork(items, policy) {
     const done = !item.revalidationIds?.length &&
       applicable.get(item.id).every(id => complete(byId.get(id))) &&
       (applicableWork.length > 0 || ownUnit(item)) && applicableWork.every(complete) &&
-      (!ownUnit(item) || item.status === "done");
+      (!ownUnit(item) || (item.status === "done" || item.status === "rejected"));
     visiting.delete(item.id);
     completion.set(item.id, done);
     return done;
@@ -112,11 +127,17 @@ function projectWork(items, policy) {
   function units(item) {
     if (leaves.has(item.id)) return leaves.get(item.id);
     const descendants = scope.get(item.id);
-    const result = item.workflow?.kind === "feature" && !item.archivedAt ? new Set([item])
-      : new Set(descendants.flatMap(entry => [...units(entry)]));
-    if (ownUnit(item)) result.add(item);
+    const result = new Set(descendants.flatMap(entry => [...units(entry)]));
+    if (ownUnit(item) && !result.size) result.add(item);
     leaves.set(item.id, result);
     return result;
+  }
+
+  // Planning scope counts each top-level actionable ticket once. Its children count in its own progress.
+  function grouped(entries) {
+    return new Set([...entries].flatMap(item =>
+      planning.has(item.type) ? [...grouped(scope.get(item.id))] :
+        units(item).size ? [item] : []));
   }
 
   function totals(entries) {
@@ -130,18 +151,15 @@ function projectWork(items, policy) {
     return { done: verified.length, total: entries.size };
   }
 
-  const projected = items.map(({ activity, comments, claim, ...item }) => {
-    const dependencies = ownRequirements(item)
-      ? [...new Set([...applicable.get(item.id), ...scope.get(item.id).filter(entry => units(entry).size).map(entry => entry.id)])]
-      : applicable.get(item.id);
+  const projected = items.map(({ activity, comments, ...item }) => {
+    const dependencies = item.type === "bug" ? [...new Set([...applicable.get(item.id), ...scope.get(item.id).map(child => child.id)])] : applicable.get(item.id);
     const waitingOn = dependencies.filter(id => !complete(byId.get(id)));
     const revalidationIds = [...new Set([...(item.revalidationIds || []),
       ...(item.status === "done" ? waitingOn : [])])];
     return {
       ...item,
-      claim: claim ? { expiresAt: claim.expiresAt } : null,
-      progress: totals(item.workflow?.kind === "feature"
-        ? new Set(scope.get(item.id).flatMap(entry => [...units(entry)])) : units(item)),
+      progress: totals(item.type === "sprint" ? units(item) :
+        scope.get(item.id).length ? grouped(scope.get(item.id)) : units(item)),
       complete: complete(item),
       waitingOn,
       revalidationIds,
@@ -153,7 +171,7 @@ function projectWork(items, policy) {
     };
   });
   const roots = items.filter(item => !item.parentId && item.type !== "sprint");
-  return { items: projected, progress: totals(new Set(roots.flatMap(item => [...units(item)]))) };
+  return { items: projected, progress: totals(grouped(roots)) };
 }
 
 module.exports = { parents, validateGraph, projectWork };

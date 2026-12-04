@@ -18,16 +18,12 @@
 
 ## Completion
 
-A standalone story, task, bug or subtask uses its stored workflow status
-and is effectively complete only when its applicable prerequisites are
-complete and it has no pending revalidation. An item with children uses
-verified descendant work. Milestones, releases and epics use hierarchy
-scope. Empty planning branches contribute zero units and are incomplete.
-Sprints use their assigned items and their descendants. Each actionable
-leaf counts once per scope, including when both a parent and descendant
-are assigned to the same sprint. Sprint membership does not add units to
-project progress. Explicit prerequisites apply through hierarchy and
-sprint membership. Circles in the effective graph are rejected.
+An actionable ticket is complete when its status, prerequisites and child
+work allow it. Project, release, milestone and epic rollups count the first
+actionable ticket on a branch once. Each parent shows its own child progress.
+Sprints count distinct actionable leaves. Empty planning scopes contribute
+zero units. Linked bugs block testing completion until QA closes or rejects
+them. Deferral leaves the bug open. Cycles are rejected.
 
 A blocked new Done transition returns 409 with prerequisite names. Reopening
 a prerequisite leaves dependent historical Done records and evidence intact,
@@ -76,80 +72,31 @@ replay after the known window has elapsed.
    verify backup recovery mechanics. Production data recovery requires a
    separate operational decision and a verified recovery point.
 
-## Verification policy
+## Engineering and QA
 
-Owners configure Verification in Project settings. Verification and acceptance
-are independent dimensions. Solo / Autonomous selects self-verification and
-automatic acceptance. Collaborative selects self-verification and explicit owner
-acceptance. Strict Independent QA selects distinct review and explicit owner
-acceptance. Owners can choose independent QA with automatic acceptance directly.
+Engineering work and testing tasks use the same ticket endpoints. Set
+`discipline` to `engineering` or `qa` and add prerequisites as needed. Bug links
+use `testingTaskId` to identify the testing task where QA found the issue.
 
-Existing projects without a saved policy retain their current Work and defect
-behavior. Saving a policy activates the structured Work review workflow. No
-data migration rewrites completed tickets, evidence, or previous defect retests.
-Every saved policy has a version and a project history entry with the owner,
-timestamp, and previous and new configurations. Work in Review needs verification
-under the current policy version. This preserves earlier records for audit.
+Bug status keys are `backlog`, `ready`, `in_progress`, `review`, `in_qa` and
+`done`. They represent Open / Triage, Ready for Dev, In Development, Ready
+for QA, In QA and Closed. Deferral and rejection require a reason. The PATCH
+that moves a bug to Ready for QA includes `implementationRevision` and
+`implementationEvidence`. The ticket records the evidence in its activity.
+POST `/:id/verification` with `version`, `operationId` (UUIDv4),
+`testedRevision`, `evidence` and `outcome`. A pass closes the bug. A fail
+returns it to Ready for Dev. QA testing tasks can record verification with
+no status change. Retry an ambiguous submission with the same payload and
+operation ID.
 
-Send functional findings to POST /projects/:projectId/work/:id/verification
-with the current item version, a UUIDv4 operationId, testedRevision, evidence,
-functionalResult, and one result and evidence entry per current criterion in
-order. Supply automatedEvidence separately when applicable. A functional failure
-or any failed criterion leaves the item in Review. Retry an ambiguous submission
-with the same operation ID and payload. For explicit acceptance the project
-owner sends the current item version to POST /projects/:projectId/work/:id/acceptance.
-Automatic acceptance runs in the verification transaction and completes eligible
-dependent reviews in dependency order. An unresolved linked QA defect blocks
-acceptance. A defect retest can clear that blocker, and Work still requires its
-own valid functional verification. Reopening a linked defect or prerequisite
-invalidates active completion while preserving the historical activity entries.
+## Conventional work cutover
 
-The configured review and acceptance path uses MongoDB transactions with the
-project membership document, the Work graph and any linked defect involved in
-acceptance. Use a MongoDB replica set for these transitions.
-
-## Engineering and QA workflow templates
-
-Save a template in Project settings and apply it to an open story, task or bug.
-Squash creates two independent assignments and copies the feature's criteria
-to QA. The feature retains its identity, history, prerequisites and criteria.
-Its release counts the feature as one unit, and the feature shows its own
-assignment progress. Updating a template affects subsequent applications.
-The same template applied again returns the existing feature and assignments.
-
-Worker API paths are relative to /squash/projects/:projectId/work:
-
-- PUT /templates/:key saves owner-controlled engineering and qa assignments.
-  Each contains title, description (optional), assigneeId, and priority.
-- POST /:id/template accepts template and the feature version.
-- GET /eligible returns the caller's eligible assignments by priority and
-  ticket number. Squash checks prerequisites, workflow status, project roles,
-  the current QA policy and live claims. The feature's Engineering assignment
-  unlocks QA only after delivery.
-- POST /:id/claim accepts a caller-generated UUIDv4 claimId and returns the
-  updated item version. A claim lasts 15 minutes. Reuse the same ID after an
-  ambiguous response. After expiration, issue a fresh claim. Concurrent claims
-  with another ID conflict while the first is active.
-- POST /:id/delivery accepts claimId, version, testedRevision and evidence.
-  Engineering submits its implementation and developer test evidence here.
-  Completion unlocks QA and records delivery history.
-- POST /:id/verification additionally accepts claimId for a workflow QA
-  assignment. Use the revision delivered by Engineering. On failure include
-  defect with title and reproduction. Squash saves the failure, creates or
-  updates its defect, assigns a correction to Engineering and adds the
-  correction prerequisite to QA in one transaction. A missing Engineering
-  assignee leaves a visible unassigned correction for the project owner to
-  route. A delivered correction unlocks QA retesting. A passing retest records
-  the findings and resolves the linked defect. Project policy determines
-  automatic or explicit acceptance of the QA assignment.
-- Standalone ready work remains claimable and continues through its own
-  configured verification workflow.
-
-Engineering delivery and QA verification are recorded separately. A distinct
-authorized reviewer is required under independent QA. Same-account QA uses
-the self-verification method. Feature and release completion is recalculated
-from assignments and prerequisites. Bug quality changes for workflow-managed
-defects are made through the linked assignments.
+Run `node scripts/migrate-squash-conventional.cjs PROJECT_ID PRIOR_GRAPH_MODULE`
+from the production runtime directory to compare the prior and new projections.
+Add `--apply /secure/new-backup.bson` to write the exact prior graph to a new,
+private backup file and apply a revision-guarded update. Use the recorded
+revisions to plan a rollback. A restore must reject intervening edits.
+The migration retains policy and verification history as audit data.
 
 ## Archived work and projects
 
@@ -163,8 +110,7 @@ A ticket's stable link includes its project and ticket UUID. Only an owner can
 archive or restore a ticket. Archive is reversible and keeps comments, evidence,
 identity and history. An archived ticket is excluded from active rollups and
 remains accessible by link or the Show archived filter. Resolve child, inbound
-prerequisite, sprint membership and QA links first. Workflow assignments are
-managed together through their feature and project. Permanent deletion applies
+prerequisite, sprint membership and QA links first. Permanent deletion applies
 to archived, unused draft tickets with no evidence, meaningful activity or
 prerequisites. Deletion removes ticket content and reserves the old ID and number
 so links cannot resolve to another ticket.
@@ -172,10 +118,10 @@ so links cannot resolve to another ticket.
 Cloning copies type, title, description, priority, labels, estimate and acceptance
 criteria text to a fresh Backlog item. Uncheck every criterion. Keep the parent
 only when the clone is a subtask, because subtasks require a parent. Assignment,
-dates, sprint, prerequisites, QA links, workflow metadata, comments, attachments
+dates, sprint, prerequisites, QA links, comments, attachments
 and verification history stay associated with their original ticket.
 
-## Invitations and defect evidence
+## Invitations and ticket evidence
 
 An owner can create an email-bound invitation for an existing or future Crossworld
 account. The token is only returned at issuance, is stored as a hash, and expires
@@ -185,15 +131,7 @@ email and applies the chosen project role once. Replaying an accepted or revoked
 invitation cannot reinstate membership. Cancelling leaves an audit record. Project
 membership and contents stay private before acceptance.
 
-Defect comment evidence supports HTTPS links without embedded credentials.
-Existing references are preserved. Project owners can upload a local copy from
-the defect Evidence tab or POST a multipart file to
-/squash/comments/:commentId/evidence/:index. Squash stores the original reference
-and migration metadata, and serves the protected copy only after fresh authorization
-for the recorded project, defect and comment. A protected copy replaces the legacy
-link in the active projection. An already distributed external link remains under
-the external host's access controls. Migration uploads file bytes directly and
-does not request the legacy URL from the backend.
+Ticket discussions and attachments use the Work API and project authorization.
 
 ## Public demonstration
 

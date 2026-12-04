@@ -9,18 +9,11 @@ const ConflictError = require("../../../core/errors/conflict-error");
 const NotFoundError = require("../../../core/errors/not-found-error");
 const { access, permit, roleFor } = require("../access");
 const { addMember } = require("../projects/membership");
-const acceptanceTransaction = require("./transaction");
-const { legacy } = require("../projects/verification");
-const {
-  materialFields, defectImplementers, reviewers, currentVerification, defectBlocker, acceptanceProblem, requireVersion,
-} = require("./verification");
-const Bug = require("../bugs/model");
+const projectTransaction = require("./transaction");
 const User = require("../../users/model");
 const { Graph, Attachment } = require("./model");
 const { parents, validateGraph, projectWork } = require("./graph");
 const { ensureActive, registerLifecycle } = require("./lifecycle");
-const { registerWorkflow, engineeringActors, requireClaim, reportFailure, setDefectState, featuresDefect,
-  allowedAssignment, eligibility } = require("./workflow");
 
 const objectId = Joi.string().hex().length(24).lowercase();
 const itemId = Joi.string().guid({ version: "uuidv4" });
@@ -29,16 +22,34 @@ const date = Joi.string().pattern(/^\d{4}-\d{2}-\d{2}$/).custom((value, helpers)
   return Number.isFinite(parsed.valueOf()) && parsed.toISOString().slice(0, 10) === value
     ? value : helpers.error("string.isoDate");
 }).allow(null);
+const bugTransitions = {
+  backlog: ["ready", "deferred", "rejected"],
+  ready: ["backlog", "in_progress", "deferred", "rejected"],
+  in_progress: ["ready", "review", "deferred"],
+  review: ["in_qa", "ready", "deferred"],
+  in_qa: ["review", "ready"],
+  done: ["ready"],
+  deferred: ["backlog", "ready", "rejected"],
+  rejected: ["backlog"],
+};
 const fields = {
   title: Joi.string().trim().min(2).max(140),
   description: Joi.string().trim().allow("").max(6000),
   type: Joi.string().valid(...Object.keys(parents)),
-  status: Joi.string().valid("backlog", "ready", "in_progress", "review", "blocked", "done"),
+  status: Joi.string().valid("backlog", "ready", "in_progress", "review", "blocked", "done", "in_qa", "deferred", "rejected"),
   priority: Joi.string().valid("low", "medium", "high", "critical"),
   assigneeId: objectId.allow(null),
   parentId: itemId.allow(null),
   sprintId: itemId.allow(null),
-  qaBugId: objectId.allow(null),
+  qaBugId: Joi.valid(null),
+  discipline: Joi.string().valid("engineering", "qa"),
+  severity: Joi.string().valid("minor", "moderate", "major", "critical"),
+  reproduction: Joi.string().trim().allow("").max(6000),
+  expected: Joi.string().trim().allow("").max(4000),
+  actual: Joi.string().trim().allow("").max(4000),
+  testingTaskId: itemId.allow(null),
+  implementationRevision: Joi.string().trim().min(1).max(300),
+  implementationEvidence: Joi.string().trim().min(1).max(4000),
   prerequisiteIds: Joi.array().items(itemId).unique().max(50),
   labels: Joi.array().items(Joi.string().trim().min(1).max(40)).unique().max(20),
   criteria: Joi.array().items(Joi.object({
@@ -59,7 +70,7 @@ const create = Joi.object({
   assigneeId: fields.assigneeId.default(null),
   parentId: fields.parentId.default(null),
   sprintId: fields.sprintId.default(null),
-  qaBugId: fields.qaBugId.default(null),
+
   prerequisiteIds: fields.prerequisiteIds.default([]),
   labels: fields.labels.default([]),
   criteria: fields.criteria.default([]),
@@ -116,27 +127,12 @@ function requireCompletion(items, item, revalidate = false) {
   throw new ConflictError("Completion requires verified actionable work. Use Revalidate for historical Done work.");
 }
 
-function retainRevalidation(items, previous, req, policy) {
-  const readyReviews = new Set(previous.filter(item => item.status === "review" && !item.waitingOn.length).map(item => item.id));
+function retainRevalidation(items, previous, req) {
   const waitingBefore = new Map(previous.filter(item => item.status === "done")
     .map(item => [item.id, item.waitingOn]));
   for (;;) {
     let changed = false;
-    for (const projected of projectWork(items, policy).items) {
-      if (projected.status === "review" && readyReviews.has(projected.id) && projected.waitingOn.length && policy.revision) {
-        const review = findItem(items, projected.id);
-        const previousResult = review.activity.findLast(entry => ["verification_recorded", "verification_invalidated"].includes(entry.type));
-        if (previousResult?.type === "verification_recorded" && previousResult.outcome === "pass") {
-          const entry = event(req, "verification_invalidated", { prerequisiteIds: projected.waitingOn });
-          review.activity.push(entry);
-          Object.assign(review, { version: review.version + 1, updatedAt: entry.at });
-          if (review.workflow?.kind === "qa") {
-            Object.assign(review, { status: "ready", claim: null });
-            review.workflow.awaitingAcceptance = false;
-          }
-          changed = true;
-        }
-      }
+    for (const projected of projectWork(items).items) {
       if (projected.status !== "done" || !waitingBefore.has(projected.id)) continue;
       const item = findItem(items, projected.id);
       const ids = [...new Set([...(item.revalidationIds || []),
@@ -145,23 +141,13 @@ function retainRevalidation(items, previous, req, policy) {
       const entry = event(req, "revalidation_required", { prerequisiteIds: ids });
       Object.assign(item, { revalidationIds: ids, version: item.version + 1, updatedAt: entry.at });
       item.activity.push(entry);
-      if (item.workflow?.kind && item.workflow.kind !== "feature") {
-        // Reopened prerequisites requeue managed assignments through the same eligibility gate.
-        Object.assign(item, { status: "ready", claim: null });
-        if (item.workflow.kind === "qa") {
-          item.workflow.awaitingAcceptance = false;
-          item.activity.push(event(req, "verification_invalidated", { prerequisiteIds: ids }));
-        }
-      }
       changed = true;
     }
     if (!changed) return;
   }
 }
 
-const needsPolicyTransaction = Symbol("needs policy transaction");
-
-async function mutate(req, apply, validate, session, reconcile = false) {
+async function mutate(req, apply, validate, session) {
   const project = req.project;
   for (let attempt = 0; attempt < 5; attempt += 1) {
     const previous = await Graph.findById(project._id).session(session || null).lean();
@@ -169,35 +155,29 @@ async function mutate(req, apply, validate, session, reconcile = false) {
       const fresh = await access(req.project._id, req.user._id);
       if (fresh.project.archivedAt) throw new ConflictError("Restore this project before making changes.");
     }
-    const policy = previous?.policy || legacy;
-    if (reconcile && (policy.revision || !previous) && !session) throw needsPolicyTransaction;
     const items = previous?.items || [];
-    const previousProjection = projectWork(items, policy).items;
+    const previousProjection = projectWork(items).items;
     const now = Date.now();
     const createOperations = (previous?.createOperations || []).filter(operation => operation.expiresAt > now);
-    const workflowTemplates = previous?.workflowTemplates || {};
-    const result = await apply(items, { createOperations, now, policy, workflowTemplates });
+    const result = await apply(items, { createOperations, now });
     if (result?.replayedTicket) return result.replayedTicket;
     if (result?.unchangedTicket) return result.unchangedTicket;
     validateGraph(items);
-    retainRevalidation(items, previousProjection, req, policy);
+    retainRevalidation(items, previousProjection, req);
     validate?.(items, result);
-    if (reconcile && policy.acceptance === "automatic") {
-      await acceptEligible(req, items, policy, project, session);
-    }
     // Leave room below MongoDB's BSON ceiling for storage overhead.
-    if (Buffer.byteLength(JSON.stringify({ items, createOperations, workflowTemplates })) > 10 * 1024 * 1024) {
+    if (Buffer.byteLength(JSON.stringify({ items, createOperations })) > 10 * 1024 * 1024) {
       throw new ConflictError("This project has reached its work storage limit");
     }
     if (previous) {
       const written = await Graph.updateOne(
         { _id: project._id, revision: previous.revision },
-        { $set: { items, createOperations, workflowTemplates }, $inc: { revision: 1 } }, { session },
+        { $set: { items, createOperations }, $inc: { revision: 1 } }, { session },
       );
       if (written.modifiedCount) return result;
     } else {
       try {
-        await Graph.create([{ _id: project._id, revision: 1, items, createOperations, workflowTemplates }], { session });
+        await Graph.create([{ _id: project._id, revision: 1, items, createOperations }], { session });
         return result;
       } catch (error) {
         if (error.code !== 11000) throw error;
@@ -208,23 +188,21 @@ async function mutate(req, apply, validate, session, reconcile = false) {
 }
 
 async function editGraph(req, action, apply, validate) {
-  try {
-    return await mutate(req, apply, validate, undefined, true);
-  } catch (error) {
-    if (error !== needsPolicyTransaction) throw error;
-  }
-  return acceptanceTransaction(req, (session, project, role) => {
+  return projectTransaction(req, (session, project, role) => {
     permit(role, action);
     req.project = project;
     req.projectRole = role;
-    return mutate(req, apply, validate, session, true);
+    return mutate(req, apply, validate, session);
   });
 }
 
-async function validateQa(project, item) {
-  if (item.qaBugId && (item.type !== "bug" ||
-      !await Bug.exists({ _id: item.qaBugId, projectId: project._id }))) {
-    throw new BadRequestError("Choose a QA defect in this project for a bug");
+function validateTicket(item) {
+  if (item.type === "bug") {
+    if (!Object.hasOwn(bugTransitions, item.status)) throw new BadRequestError("Choose a bug status.");
+  } else if (["in_qa", "deferred", "rejected"].includes(item.status) ||
+    ["severity", "reproduction", "expected", "actual", "testingTaskId", "implementationRevision", "implementationEvidence"]
+      .some(field => item[field] != null)) {
+    throw new BadRequestError("Bug fields and statuses require a bug.");
   }
 }
 
@@ -232,8 +210,7 @@ function event(req, type, details = {}) {
   return { type, actorId: String(req.user._id), at: new Date().toISOString(), ...details };
 }
 
-registerWorkflow(router, { parse, mutate, acceptanceTransaction, event, itemId, findItem, permit });
-registerLifecycle(router, { parse, mutate, acceptanceTransaction, event, itemId, findItem, permit });
+registerLifecycle(router, { parse, mutate, projectTransaction, event, itemId, findItem, permit });
 
 router.get("/", async (req, res) => {
   const graph = await Graph.findById(req.project._id).lean();
@@ -243,11 +220,10 @@ router.get("/", async (req, res) => {
   res.set("ETag", etag);
   if (req.fresh) return res.sendStatus(304);
   const people = await User.find({ _id: { $in: [...memberIds(req.project)] } }, "name").lean();
-  const projected = projectWork(graph?.items || [], graph?.policy);
+  const projected = projectWork(graph?.items || []);
   res.send({
     ...projected, items: projected.items.filter(item => !item.removedAt),
     actorId,
-    policy: graph?.policy || legacy,
     revision: graph?.revision || 0,
     accessRevision: req.project.accessRevision || 0,
     canAddMembers: req.projectRole === "owner",
@@ -257,19 +233,21 @@ router.get("/", async (req, res) => {
 });
 
 router.post("/", async (req, res) => {
-  permit(req.projectRole, "createWork");
-  const input = parse(create, req.body);
+
+  const { qaBugId, ...input } = parse(create, req.body);
+  const action = req.projectRole === "qa" && (input.type === "bug" || input.discipline === "qa") ? "createDefect" : "createWork";
+  permit(req.projectRole, action);
   const header = req.get("Idempotency-Key");
   const key = header === undefined ? null : parse(itemId.lowercase(), header);
   const actorId = String(req.user._id);
   // Joi normalizes fields and defaults before hashing. Sort object keys at
   // each level so semantically identical JSON object order replays safely.
-  const hash = key && createHash("sha256").update(JSON.stringify(input, (_field, value) =>
+  const hash = key && createHash("sha256").update(JSON.stringify({ ...input, qaBugId: qaBugId ?? null }, (_field, value) =>
     value && typeof value === "object" && !Array.isArray(value)
       ? Object.fromEntries(Object.keys(value).sort().map(name => [name, value[name]]))
       : value)).digest("hex");
-  const result = await editGraph(req, "createWork", async (items, { createOperations, now, policy }) => {
-    if (req.projectRole === "worker" &&
+  const result = await editGraph(req, action, (items, { createOperations, now }) => {
+    if (req.projectRole !== "owner" &&
         (["sprint", "epic", "release", "milestone"].includes(input.type) ||
          (input.assigneeId && input.assigneeId !== actorId))) {
       throw new ForbiddenError("Workers can create actionable work assigned to themselves or left unassigned.");
@@ -279,12 +257,14 @@ router.post("/", async (req, res) => {
       if (prior.hash !== hash) throw new ConflictError("This creation operation was already used with different ticket data.");
       return { replayedTicket: findItem(items, prior.itemId) };
     }
-    if (policy.revision && input.status === "done") throw new ConflictError("Record verification before acceptance.");
+    validateTicket(input);
+    if (input.type === "bug" && (input.status !== "backlog" || input.implementationRevision || input.implementationEvidence)) {
+      throw new BadRequestError("New bugs start in Open / Triage.");
+    }
     validateAssignment(req.project, input.assigneeId);
-    await validateQa(req.project, input);
     const id = randomUUID();
     const created = {
-      ...event(req, "created", { implementationStarted: ["in_progress", "review"].includes(input.status) }),
+      ...event(req, "created"),
       at: new Date(now).toISOString(),
     };
     if (items.length >= 1000) throw new ConflictError("This project has reached 1,000 work items");
@@ -305,43 +285,41 @@ router.get("/:id", async (req, res) => {
   const graph = await Graph.findById(req.project._id).lean();
   const items = graph?.items || [];
   const item = findItem(items, req.params.id);
-  const policy = graph?.policy || legacy;
-  const projected = findItem(projectWork(items, policy).items, req.params.id);
-  const verification = currentVerification(item, policy, req.project);
-  const blocker = policy.revision && item.status === "review"
-    ? acceptanceProblem(item, projected, policy, req.project) || await defectBlocker(req.project, item)
-    : null;
-  const actorId = String(req.user._id);
-  const assignmentProblem = item.workflow && item.workflow.kind !== "feature" && item.status !== "done"
-    ? eligibility(item, projected, items, req.project, policy, actorId, Date.now())
-    : null;
-  res.send({ ...item, ...projected, policy, verification, blocker, assignmentProblem });
+  const projected = findItem(projectWork(items).items, req.params.id);
+  res.send({ ...item, ...projected });
 });
 
 router.patch("/:id", async (req, res) => {
-  permit(req.projectRole, "editWork");
-  const { version, revalidate, ...input } = parse(Joi.object({
+  const action = req.projectRole === "qa" ? "reviewDefect" : "editWork";
+  permit(req.projectRole, action);
+  const { version, revalidate, qaBugId, reason, implementationRevision, implementationEvidence, ...input } = parse(Joi.object({
     ...fields,
+    reason: Joi.string().trim().min(1).max(2000),
     revalidate: Joi.boolean().valid(true),
     version: Joi.number().integer().positive().required(),
   }).min(2), req.body);
+  void qaBugId;
   let completing;
-  const result = await editGraph(req, "editWork", async (items, { policy }) => {
+  const result = await editGraph(req, action, items => {
     const item = ensureActive(findItem(items, req.params.id));
-    if (req.projectRole === "worker") {
-      const planningFields = ["type", "assigneeId", "parentId", "sprintId", "qaBugId", "prerequisiteIds", "startDate", "dueDate"];
+    if (req.projectRole === "qa") {
+      const editingTesting = item.type !== "bug" && item.discipline === "qa" && item.assigneeId === String(req.user._id);
+      const reviewingBug = item.type === "bug" && Object.keys(input).every(key =>
+        ["status", "title", "description", "severity", "priority", "reproduction", "expected", "actual", "testingTaskId"].includes(key)) &&
+        !["in_progress", "review", "done"].includes(input.status);
+      if (!editingTesting && !reviewingBug) throw new ForbiddenError("QA can edit assigned testing tasks and triage or review bugs.");
+    }
+    if (req.projectRole !== "owner" && !(req.projectRole === "qa" && item.type === "bug")) {
+      const planningFields = ["type", "assigneeId", "parentId", "sprintId", "discipline", "prerequisiteIds", "startDate", "dueDate"];
       if (item.assigneeId !== String(req.user._id) ||
         ["sprint", "epic", "release", "milestone"].includes(item.type) ||
-        planningFields.some(key => key in input && JSON.stringify(input[key]) !== JSON.stringify(item[key]))) {
+        planningFields.some(key => key in input && JSON.stringify(input[key]) !== JSON.stringify(key === "discipline" ? item[key] || "engineering" : item[key]))) {
         throw new ForbiddenError("Workers can edit assigned actionable work. Project planning and assignment require an owner.");
       }
     }
     if (version !== item.version) throw new ConflictError("This item changed. Refresh before editing it again.");
     if ("assigneeId" in input && input.assigneeId !== item.assigneeId) validateAssignment(req.project, input.assigneeId);
     completing = item.status !== "done" && input.status === "done";
-    if (policy.revision && (completing || revalidate)) {
-      throw new ConflictError("Move work to Review and record current verification before acceptance.");
-    }
     if (revalidate) {
       if (Object.keys(input).length || item.status !== "done" || !item.revalidationIds?.length) {
         throw new ConflictError("Only historical Done work requiring revalidation can be revalidated.");
@@ -351,191 +329,99 @@ router.patch("/:id", async (req, res) => {
       item.activity.push(entry);
       return item;
     }
-    const updated = { ...item, ...input };
-    if ("qaBugId" in input || "type" in input) await validateQa(req.project, updated);
+    validateTicket({ ...item, ...input });
+    if ("type" in input && (item.type === "bug") !== (input.type === "bug")) {
+      throw new ConflictError("Bug records keep their ticket type.");
+    }
+    if (input.status && input.status !== item.status) {
+      if (item.type === "bug") {
+        if (!bugTransitions[item.status]?.includes(input.status)) throw new ConflictError("That bug transition is unavailable.");
+        if (["deferred", "rejected"].includes(input.status) && !reason) throw new BadRequestError("Record a reason for the triage decision.");
+        if (input.status === "review" && item.status === "in_progress" &&
+            !(implementationRevision && implementationEvidence)) {
+          throw new BadRequestError("Record the implementation revision and evidence before QA.");
+        }
+        if (input.status === "in_qa") permit(req.projectRole, "reviewDefect");
+      }
+      if (["in_progress", "in_qa"].includes(input.status) && findItem(projectWork(items).items, item.id).waitingOn.length) {
+        throw new ConflictError("Complete the prerequisites before starting work.");
+      }
+    }
+    if ((implementationRevision || implementationEvidence) &&
+        !(item.status === "in_progress" && input.status === "review")) {
+      throw new ConflictError("Record implementation evidence when moving a bug to Ready for QA.");
+    }
     const changes = Object.fromEntries(Object.keys(input)
       .filter(key => JSON.stringify(item[key]) !== JSON.stringify(input[key]))
       .map(key => [key, { from: item[key], to: input[key] }]));
-    if (item.workflow && ["criteria", "parentId", "prerequisiteIds", "status", "type", "qaBugId"]
-      .some(field => field in changes)) {
-      throw new ConflictError("Use the workflow assignment actions for requirements, relationships and transitions.");
-    }
-    if (item.workflow && "assigneeId" in changes) {
-      const kind = item.workflow.kind;
-      if (kind !== "feature" && !allowedAssignment(req.project, input.assigneeId, kind, policy)) {
-        throw new ConflictError("Choose an assignee with a role eligible for this assignment.");
-      }
-      if (item.workflow.awaitingAcceptance || item.status === "done") {
-        throw new ConflictError("An assignment with recorded completion cannot be reassigned.");
-      }
-      if (kind === "qa" && policy.verification === "independent" && engineeringActors(items, item).has(input.assigneeId)) {
-        throw new ConflictError("Independent QA requires a reviewer distinct from Engineering.");
-      }
-      item.claim = null;
-    }
     if (Object.keys(changes).length) {
-      const entry = event(req, "updated", { changes });
+      const entry = event(req, "updated", { changes, ...(reason && { reason }) });
       Object.assign(item, input, { version: item.version + 1, updatedAt: entry.at });
       if (input.status && input.status !== "done") delete item.revalidationIds;
-      if (!item.workflow && (changes.assigneeId || changes.status?.to === "review")) item.claim = null;
       item.activity.push(entry);
-      if (policy.revision && (materialFields.some(field => field in changes) || "status" in changes)) {
-        if (item.status === "done") item.status = "review";
-        item.activity.push(event(req, "verification_invalidated"));
-      }
+      if (implementationRevision) item.activity.push(event(req, "implementation_recorded", {
+        revision: implementationRevision, evidence: implementationEvidence,
+      }));
     }
     return item;
   }, (items, item) => { if (completing || revalidate) requireCompletion(items, item, revalidate); });
   res.send(result);
 });
 
-const verifyInput = Joi.object({
+const verificationInput = Joi.object({
   version: Joi.number().integer().positive().required(),
   operationId: itemId.required(),
-  claimId: itemId,
-  defect: Joi.object({
-    title: Joi.string().trim().min(2).max(120).required(),
-    reproduction: Joi.string().trim().min(1).max(5000).required(),
-  }),
   testedRevision: Joi.string().trim().min(1).max(300).required(),
   evidence: Joi.string().trim().min(1).max(4000).required(),
-  automatedEvidence: Joi.string().trim().max(4000).allow("").default(""),
-  functionalResult: Joi.string().valid("pass", "fail").required(),
-  results: Joi.array().items(Joi.object({
-    result: Joi.string().valid("pass", "fail").required(),
-    evidence: Joi.string().trim().min(1).max(1000).required(),
-  })).max(40).required(),
+  outcome: Joi.string().valid("pass", "fail").required(),
 });
-
-function acceptItem(req, item, policy, method, verification) {
-  const entry = event(req, "accepted", { method, policy, verificationId: verification.operationId });
-  Object.assign(item, { status: "done", version: item.version + 1, updatedAt: entry.at });
-  delete item.revalidationIds;
-  if (item.workflow?.kind === "qa") item.workflow.awaitingAcceptance = false;
-  item.activity.push(entry);
-}
-
-async function acceptEligible(req, items, policy, project, session) {
-  for (;;) {
-    let changed = false;
-    const projection = projectWork(items, policy).items;
-    for (const [index, item] of items.entries()) {
-      if (item.archivedAt || item.status !== "review" || acceptanceProblem(item, projection[index], policy, project)) continue;
-      if (await defectBlocker(project, item, session)) continue;
-      acceptItem(req, item, policy, "automatic", currentVerification(item, policy, project));
-      changed = true;
-    }
-    if (!changed) return;
-  }
-}
 
 router.post("/:id/verification", async (req, res) => {
-  permit(req.projectRole, "evidence");
-  const input = parse(verifyInput, req.body);
-  const actorId = String(req.user._id);
+  const input = parse(verificationInput, req.body);
+  const actor = String(req.user._id);
   const digest = createHash("sha256").update(JSON.stringify(input)).digest("hex");
-  const result = await acceptanceTransaction(req, (session, project, role) => {
-    permit(role, "evidence");
-    return mutate(req, async (items, { policy, now }) => {
-      const item = ensureActive(findItem(items, req.params.id));
-      const existing = item.activity.find(entry => entry.type === "verification_recorded" &&
-        entry.actorId === actorId && entry.operationId === input.operationId);
-      if (existing) {
-        if (existing.digest !== digest) throw new ConflictError("Verification operation already used with different evidence.");
-        return { unchangedTicket: item };
-      }
-      requireVersion(item, input.version);
-      if (!policy.revision) throw new ConflictError("Ask the project owner to configure verification policy.");
-      if (item.status !== "review" || findItem(projectWork(items, policy).items, item.id).automaticCompletion) {
-        throw new ConflictError("Submit verification on actionable work in Review.");
-      }
-      const qaAssignment = item.workflow?.kind === "qa";
-      if (item.workflow && !qaAssignment) throw new ConflictError("Use Engineering delivery for this assignment.");
-      let sameEngineeringActor = false;
-      let correction;
-      if (qaAssignment) {
-        requireClaim(item, input.claimId, actorId, now);
-        if (!allowedAssignment(project, actorId, "qa", policy)) throw new ForbiddenError("Your project role cannot perform this QA assignment.");
-        const projected = findItem(projectWork(items, policy).items, item.id);
-        if (projected.waitingOn.length) throw new ConflictError("Complete Engineering delivery before QA.");
-        sameEngineeringActor = engineeringActors(items, item).has(actorId);
-        correction = featuresDefect(items, item);
-        const delivered = correction || findItem(items, item.prerequisiteIds[0]);
-        const revision = delivered.activity.findLast(entry => entry.type === "delivered")?.testedRevision;
-        if (!revision || revision !== input.testedRevision) {
-          throw new ConflictError("Verify the revision recorded by the latest Engineering delivery.");
-        }
-      }
-      const linked = item.qaBugId && await Bug.findOne({
-        _id: item.qaBugId, projectId: project._id,
-      }, "assignee quality.history").session(session).lean();
-      const independent = (qaAssignment ? allowedAssignment(project, actorId, "qa", policy) && !sameEngineeringActor
-        : reviewers(project, item).includes(actorId)) && !defectImplementers(linked).has(actorId);
-      const self = policy.verification === "self_permitted" &&
-        (qaAssignment || role === "owner" || (role === "worker" && item.assigneeId === actorId));
-      if (!independent && !self) throw new ForbiddenError(
-        policy.verification === "independent"
-          ? "Independent QA requires a distinct owner or QA reviewer who did not implement this work."
-          : "Only an assigned worker, project owner or distinct QA reviewer can verify this work.",
-      );
-      if (input.results.length !== item.criteria.length) {
-        throw new BadRequestError("Supply a result and functional evidence for each acceptance criterion.");
-      }
-      const criteria = item.criteria.map(({ text }, index) => ({ text, ...input.results[index] }));
-      const outcome = input.functionalResult === "pass" && criteria.every(check => check.result === "pass") ? "pass" : "fail";
-      const { version, operationId, testedRevision, evidence, automatedEvidence, functionalResult } = input;
-      const entry = event(req, "verification_recorded", {
-        operationId, testedRevision, evidence, automatedEvidence, functionalResult,
-        digest, policy, criteria, outcome, workVersion: version,
-        method: independent ? "independent_qa" : "self_verification",
-      });
-      item.criteria = criteria.map(({ text, result }) => ({ text, done: result === "pass" }));
-      item.activity.push(entry);
-      Object.assign(item, { version: version + 1, updatedAt: entry.at });
-      if (qaAssignment) {
-        item.claim = null;
-        if (outcome === "fail") {
-          if (!input.defect) throw new BadRequestError("A failed QA assignment requires a defect title and reproduction.");
-          await reportFailure(items, item, input, req, project, session, event);
-        } else {
-          if (input.defect) throw new BadRequestError("Report a defect with a failed QA result.");
-          if (correction) await setDefectState(project, correction.workflow.defectId, "verified", req.user._id,
-            { reason: evidence, testedRevision, method: entry.method, policy }, session);
-          item.workflow.awaitingAcceptance = policy.acceptance === "owner";
-          const feature = findItem(items, item.workflow.featureId);
-          feature.criteria = item.criteria;
-          Object.assign(feature, { version: feature.version + 1, updatedAt: entry.at });
-          feature.activity.push(event(req, "workflow_qa_passed", { qaId: item.id, operationId }));
-
-        }
-      }
-      if (policy.acceptance === "automatic") await acceptEligible(req, items, policy, project, session);
-      return item;
-    }, null, session);
-  });
-  res.send(result);
-});
-
-router.post("/:id/acceptance", async (req, res) => {
-  permit(req.projectRole, "administer");
-  const { version } = parse(Joi.object({ version: Joi.number().integer().positive().required() }), req.body);
-  const result = await acceptanceTransaction(req, (session, project, role) => {
-    permit(role, "administer");
-    return mutate(req, async (items, { policy }) => {
-      const item = ensureActive(findItem(items, req.params.id));
-      const accepted = item.activity.at(-1);
-      if (item.status === "done" && accepted?.type === "accepted" &&
-          accepted.method === "owner" && item.version === version + 1) return { unchangedTicket: item };
-      requireVersion(item, version);
-      if (!policy.revision || policy.acceptance !== "owner") {
-        throw new ConflictError("This project does not use explicit owner acceptance.");
-      }
-      const projected = findItem(projectWork(items, policy).items, item.id);
-      const problem = acceptanceProblem(item, projected, policy, project) || await defectBlocker(project, item, session);
-      if (problem) throw new ConflictError(problem);
-      acceptItem(req, item, policy, "owner", currentVerification(item, policy, project));
-      return item;
-    }, null, session);
+  const result = await editGraph(req, "reviewDefect", items => {
+    const item = ensureActive(findItem(items, req.params.id));
+    const existing = item.activity.find(entry => entry.type === "verification_recorded" &&
+      entry.actorId === actor && entry.operationId === input.operationId);
+    if (existing) {
+      if (existing.digest !== digest) throw new ConflictError("Verification operation already used with different evidence.");
+      return { unchangedTicket: item };
+    }
+    if (item.version !== input.version) throw new ConflictError("This item changed. Refresh before recording verification.");
+    if (item.type === "bug" && item.status !== "in_qa") throw new ConflictError("Move the bug to In QA before validating.");
+    if (item.type !== "bug" && (item.discipline !== "qa" || ["sprint", "epic", "release", "milestone"].includes(item.type))) throw new ConflictError("Record verification on a bug or testing task.");
+    if (item.type !== "bug" && req.projectRole === "qa" && item.assigneeId !== actor) {
+      throw new ForbiddenError("Only the assigned QA member can verify this testing task.");
+    }
+    if (findItem(projectWork(items).items, item.id).waitingOn.length) throw new ConflictError("Complete prerequisites before verifying.");
+    const related = [item, ...item.prerequisiteIds.map(id => findItem(items, id))];
+    const implementation = item.activity.findLast(entry => entry.type === "implementation_recorded");
+    if (item.type === "bug" && (!implementation || implementation.revision !== input.testedRevision)) {
+      throw new ConflictError("Validate the revision recorded by Engineering.");
+    }
+    const implementers = related.flatMap(work => work.activity.filter(entry =>
+      ["implementation_recorded", "delivered"].includes(entry.type) ||
+      (work.type !== "bug" && work.discipline !== "qa" && entry.changes?.status?.to === "done")));
+    const method = implementers.some(entry => entry.actorId === actor) ? "self_verification" :
+      implementers.length ? "independent_qa" : "qa_review";
+    const entry = event(req, "verification_recorded", { ...input, digest, method, workVersion: input.version });
+    item.activity.push(entry);
+    if (item.type === "bug") {
+      const status = input.outcome === "pass" ? "done" : "ready";
+      item.activity.push(event(req, input.outcome === "pass" ? "bug_closed" : "bug_reopened", {
+        from: item.status, to: status, verificationId: input.operationId,
+      }));
+      item.status = status;
+      delete item.revalidationIds;
+    }
+    Object.assign(item, { version: item.version + 1, updatedAt: entry.at });
+    return item;
+  }, (items, item) => {
+    if (item.type === "bug" && item.status === "done" && item.activity.at(-1)?.type === "bug_closed") {
+      const projected = findItem(projectWork(items).items, item.id);
+      if (!projected.complete) throw new ConflictError("Complete bug prerequisites and child work before closing.");
+    }
   });
   res.send(result);
 });
@@ -597,23 +483,4 @@ router.get("/:id/attachments/:attachmentId", async (req, res) => {
   res.attachment(record.name).type("application/octet-stream").send(blob.content);
 });
 
-async function defectChanged(req, defectId, session, cleared) {
-  return mutate(req, async (items, { policy }) => {
-    if (!policy.revision) return { unchangedTicket: {} };
-    const linked = items.filter(item => item.qaBugId === defectId);
-    if (!linked.length) return { unchangedTicket: {} };
-    if (!cleared) {
-      for (const item of linked.filter(item => item.status === "done" || item.status === "review")) {
-        const entry = event(req, "verification_invalidated", { defectId });
-        Object.assign(item, { status: "review", version: item.version + 1, updatedAt: entry.at });
-        item.activity.push(entry);
-      }
-    } else if (policy.acceptance === "automatic") {
-      await acceptEligible(req, items, policy, req.project, session);
-    }
-    return {};
-  }, null, session);
-}
-
 module.exports = router;
-module.exports.defectChanged = defectChanged;

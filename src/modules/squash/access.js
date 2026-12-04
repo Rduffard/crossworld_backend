@@ -14,7 +14,6 @@ const actions = {
   comment: ["owner", "worker", "qa"],
   evidence: ["owner", "worker", "qa"],
   createDefect: ["owner", "qa"],
-  readQuality: ["owner", "qa"],
   reviewDefect: ["owner", "qa"],
 };
 

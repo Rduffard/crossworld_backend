@@ -9,14 +9,14 @@ function ensureActive(item) {
 }
 
 function isolatedLeaf(items, item) {
-  return !item.workflow && !item.qaBugId && !items.some(other =>
-    other.parentId === item.id || other.sprintId === item.id || other.prerequisiteIds.includes(item.id));
+  return !item.testingTaskId && !items.some(other =>
+    other.testingTaskId === item.id || other.parentId === item.id || other.sprintId === item.id || other.prerequisiteIds.includes(item.id));
 }
 
-function registerLifecycle(router, { parse, mutate, acceptanceTransaction, event, itemId, findItem, permit }) {
+function registerLifecycle(router, { parse, mutate, projectTransaction, event, itemId, findItem, permit }) {
   function ownerChange(req, operation) {
     permit(req.projectRole, "administer");
-    return acceptanceTransaction(req, (session, _project, role) => {
+    return projectTransaction(req, (session, _project, role) => {
       permit(role, "administer");
       return mutate(req, operation, null, session);
     });
@@ -41,7 +41,7 @@ function registerLifecycle(router, { parse, mutate, acceptanceTransaction, event
         title: ("Copy of " + source.title).slice(0, 140), description: source.description,
         priority: source.priority, status: "backlog", assigneeId: null,
         parentId: source.type === "subtask" ? source.parentId : null,
-        sprintId: null, qaBugId: null, prerequisiteIds: [], labels: source.labels,
+        sprintId: null, discipline: source.discipline, prerequisiteIds: [], labels: source.labels,
         criteria: source.criteria.map(({text}) => ({text, done:false})), estimate: source.estimate,
         startDate: null, dueDate: null, updatedAt: entry.at, createdAt: entry.at,
         comments: [], attachments: [], activity: [entry],
@@ -64,7 +64,7 @@ function registerLifecycle(router, { parse, mutate, acceptanceTransaction, event
         throw new ConflictError("Remove dependent, child, sprint, or QA relationships before archiving this item.");
       }
       const entry = event(req, archived ? "archived" : "restored");
-      Object.assign(item, { archivedAt: archived ? entry.at : null, claim: null,
+      Object.assign(item, { archivedAt: archived ? entry.at : null,
         updatedAt: entry.at, version: item.version + 1 });
       item.activity.push(entry);
       return item;

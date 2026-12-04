@@ -27,8 +27,8 @@ async function publish(req, res) {
   const output = await transaction({ project, user: req.user }, async (session, current, role) => {
     permit(role, "editProject");
     if (current.visibility !== "public") throw new ConflictError("Publish the project in Visibility before sharing demonstration items.");
-    const graph = await Graph.findById(current._id, "items policy").session(session).lean();
-    const all = projectWork(graph?.items || [], graph?.policy).items;
+    const graph = await Graph.findById(current._id, "items").session(session).lean();
+    const all = projectWork(graph?.items || []).items;
     const ids = new Set(value.itemIds);
     const selected = all.filter(item => ids.has(item.id) && !item.archivedAt && !item.removedAt)
       .map(item => [item.id, item]);

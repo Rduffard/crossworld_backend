@@ -103,7 +103,7 @@ test("Squash role isolation, publication, revocation and independent QA", async 
   await call(work + "/" + unassigned.id, { token: worker, method: "PATCH",
     body: { version: unassigned.version, status: "in_progress" }, status: 403 });
   await call(itemPath, { token: worker, method: "PATCH", body: { version: item.version, assigneeId: users[3]._id }, status: 403 });
-  const workUpdate = await json(itemPath, { token: worker, method: "PATCH",
+  await json(itemPath, { token: worker, method: "PATCH",
     body: { version: item.version, status: "in_progress" } });
   const comment = { method: "POST", body: { text: "Fixture evidence" } };
   await call(itemPath + "/comments", { token: viewer, ...comment, status: 403 });
@@ -124,46 +124,28 @@ test("Squash role isolation, publication, revocation and independent QA", async 
   assert.equal((await json(root, { token: owner })).repoFullName, undefined);
 
   const bugs = "/squash/bugs";
-  const defectData = { title: "Private correction", projectId: project._id, assignee: users[0]._id };
-  await call(bugs, { token: worker, method: "POST", body: defectData, status: 403 });
-  await call(bugs, { token: reviewer, method: "POST", body: { ...defectData, status: "resolved" }, status: 400 });
-  for (const assignee of [users[2]._id, users[3]._id, "000000000000000000000001"]) {
-    await call(bugs, { token: reviewer, method: "POST", body: { ...defectData, assignee }, status: 400 });
-  }
-  const defect = await json(bugs, { token: reviewer, method: "POST", body: defectData, status: 201 });
-  assert.equal(defect.assigneeName, users[0].name);
-  await json(work + "/" + item.id, { token: owner, method: "PATCH",
-    body: { version: workUpdate.version, type: "bug", qaBugId: defect._id } });
+  const defect = await json(work, { token: reviewer, method: "POST",
+    body: { title: "Private correction", type: "bug", severity: "major" }, status: 201 });
+  const defectPath = work + "/" + defect.id;
+  const transition = (token, status, version, fields = {}) => json(defectPath, { token, method: "PATCH",
+    body: { version, status, ...fields } });
+  const ready = await transition(reviewer, "ready", defect.version);
+  const active = await transition(owner, "in_progress", ready.version);
+  const forQA = await transition(owner, "review", active.version, {
+    implementationRevision: "revision-1", implementationEvidence: "Correction and regression test",
+  });
+  const inQA = await transition(reviewer, "in_qa", forQA.version);
+  const result = { version: inQA.version, outcome: "pass", testedRevision: "revision-1", evidence: "Reproduced and retested",
+    operationId: "792c831c-27f0-49a5-8017-29fab95a5217" };
+  const verification = defectPath + "/verification";
+  await call(verification, { token: outsider, method: "POST", body: result, status: 404 });
+  await call(verification, { token: viewer, method: "POST", body: result, status: 403 });
+  const closed = await json(verification, { token: reviewer, method: "POST", body: result });
+  assert.equal(closed.activity.find(entry => entry.type === "verification_recorded").method, "independent_qa");
   assert.deepEqual(await json(bugs, { token: outsider }), []);
-  assert.equal((await json(bugs, { token: reviewer })).length, 1);
+  assert.equal((await json(bugs, { token: reviewer }))[0]._id, defect.id);
   await call(bugs + "?projectId=" + project._id, { token: outsider, status: 404 });
-  const quality = bugs + "/" + defect._id + "/quality";
-  const hidden = await json(quality, { token: outsider, status: 404 });
-  assert.deepEqual(hidden, await json(bugs + "/ffffffffffffffffffffffff/quality", { token: outsider, status: 404 }));
-  await call(quality, { token: viewer, status: 403 });
-  await call(quality, { token: reviewer, method: "PATCH", status: 400,
-    body: { state: "triage", priority: "medium", severity: "major", revision: 0, assignee: users[2]._id } });
-  const transition = (state, revision, token = owner, status = 200) => json(quality, { token, method: "PATCH",
-    body: { state, priority: "medium", severity: "major", revision, reason: "Fixture verification" }, status });
-  for (const [revision, state] of ["accepted", "assigned", "correction", "retest"].entries()) {
-    await transition(state, revision);
-  }
-  await transition("verified", 4, owner, 403);
-  assert.equal((await transition("verified", 4, current)).state, "verified");
-  const cleared = await json(quality, { token: current, method: "PATCH",
-    body: { state: "verified", priority: "medium", severity: "major", revision: 5, assignee: null } });
-  assert.equal(cleared.revision, 6);
-  const updatedDefect = (await json(bugs, { token: reviewer }))[0];
-  assert.equal(updatedDefect.assignee, null);
-  assert.equal(updatedDefect.assigneeName, null);
-  await transition("closed", 6, owner, 403);
-
-  const comments = "/squash/comments";
-  await call(comments, { token: viewer, method: "POST", body: { bugId: defect._id, text: "Denied" }, status: 403 });
-  const note = await json(comments, { token: reviewer, method: "POST", body: { bugId: defect._id, text: "QA evidence" }, status: 201 });
-  await call(comments + "/" + note._id, { token: outsider, method: "DELETE", status: 404 });
-  await call(comments + "?bugId=" + defect._id, { token: viewer });
-  await call(comments + "/" + note._id, { token: reviewer, method: "DELETE" });
+  await call(defectPath + "/comments", { token: reviewer, method: "POST", body: { text: "QA evidence" }, status: 201 });
 
   const publish = (token, body, status) => json(root + "/visibility", { token, method: "PATCH", body, status });
   await publish(worker, { visibility: "public", confirmed: true }, 403);
@@ -178,7 +160,7 @@ test("Squash role isolation, publication, revocation and independent QA", async 
   await call(publicUrl, { status: 404 });
 
   await call(members + "/" + users[2]._id, { token: owner, method: "PATCH", body: { role: "viewer" } });
-  await call(quality, { token: current, status: 403 });
+  await call(verification, { token: current, method: "POST", body: result, status: 403 });
   await call(members + "/" + users[2]._id, { token: owner, method: "DELETE" });
   for (const token of [reviewer, current, compatibility]) {
     await call(itemPath, { token, status: 404 });

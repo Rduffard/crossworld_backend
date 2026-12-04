@@ -10,7 +10,7 @@ import { startTestMongo } from "../support/mongo-fixture.mjs";
 
 const require = createRequire(import.meta.url);
 
-test("Squash work persists with membership, graph integrity, history and existing QA", async t => {
+test("Squash work persists with membership, graph integrity, history and conventional QA", async t => {
   const { uri, pid } = await startTestMongo(t);
   const mongoose = require("mongoose");
   const express = require("express");
@@ -77,12 +77,12 @@ test("Squash work persists with membership, graph integrity, history and existin
   const initial = await request(root, { user: member });
   assert.equal(initial.items.find(item => item.id === second.id).readyToStart, false);
   assert.deepEqual(initial.items.find(item => item.id === second.id).waitingOn, [first.id]);
-  assert.deepEqual(initial.progress, { done: 0, total: 2 });
+  assert.deepEqual(initial.progress, { done: 0, total: 1 });
   await edit(leaf, { status: "done" });
   await edit(leaf, { title: "Stale edit" }, { status: 409 });
   const after = await request(root, { user: member });
   assert.equal(after.items.find(item => item.id === second.id).readyToStart, true);
-  assert.deepEqual(after.items.find(item => item.id === milestone.id).progress, { done: 1, total: 2 });
+  assert.deepEqual(after.items.find(item => item.id === milestone.id).progress, { done: 0, total: 1 });
 
   const peerA = await add({ title: "Concurrent A" });
   const peerB = await add({ title: "Concurrent B" });
@@ -93,12 +93,7 @@ test("Squash work persists with membership, graph integrity, history and existin
   assert.equal(race.filter(result => result.status === "fulfilled").length, 1);
   assert.match(race.find(result => result.status === "rejected").reason.message, /Circular prerequisites/);
 
-  const defect = await request("/bugs", {
-    method: "POST", body: { projectId: project._id, title: "Legacy QA defect" }, status: 201,
-  });
-  const bug = await add({ title: "Plan the repair", type: "bug", qaBugId: defect._id });
-  const quality = await request("/bugs/" + defect._id + "/quality");
-  assert.equal(typeof quality, "object");
+  const bug = await add({ title: "Plan the repair", type: "bug" });
   await request(root + "/" + second.id + "/comments", { method: "POST", body: { text: "Reviewed the board" }, status: 201, user: member });
   const form = new FormData();
   form.append("file", new Blob(["reference data"]), "reference.txt");
@@ -115,7 +110,7 @@ test("Squash work persists with membership, graph integrity, history and existin
   const detail = await request(root + "/" + second.id, { user: member });
   assert.equal(detail.comments[0].text, "Reviewed the board");
   assert.deepEqual(detail.activity.map(event => event.type), ["created", "commented"]);
-  assert.equal((await request("/bugs?projectId=" + project._id))[0]._id, defect._id);
+  assert.equal((await request("/bugs?projectId=" + project._id))[0]._id, bug.id);
 
   await t.test("B01 rejects Done while a prerequisite is incomplete", async () => {
     const prerequisite = await add({ title: "Unfinished prerequisite" });
@@ -219,215 +214,54 @@ test("Squash work persists with membership, graph integrity, history and existin
     }
     assert.equal((await request(root + "/" + first.id)).id, first.id);
   });
-  await t.test("Configured verification is permissioned, versioned, and drives acceptance and rollups", async () => {
-    async function fixture(verification, acceptance, role) {
-      const created = await request("/projects", { method: "POST", body: { name: "Policy fixture" }, status: 201 });
-      const base = "/projects/" + created._id;
-      const work = base + "/work";
-      const policy = base + "/verification-policy";
-      if (role) await request(base + "/members", { method: "POST", body: { email: member.email, role } });
-      else assert.equal((await request(policy)).policy.revision, 0);
-      const settings = { verification, acceptance, revision: 0 };
-      if (role) await request(policy, { method: "PATCH", body: settings, user: member, status: 403 });
-      await request(policy, { method: "PATCH", body: settings, user: outsider, status: 404 });
-      assert.equal((await request(policy, { method: "PATCH", body: settings })).revision, 1);
-      assert.equal((await request(policy)).history[0].actorId, String(owner._id));
-      const make = (data, status = 201) => request(work, { method: "POST", body: data, status });
-      const post = (item, action, body, options) => request(work + "/" + item.id + "/" + action, {
-        method: "POST", body: { version: item.version, ...body }, ...options,
-      });
-      const get = item => request(work + "/" + item.id);
-      return { base, work, policy, make, post, get };
-    }
-
-    const evidence = (result = "pass") => ({
-      operationId: randomUUID(), testedRevision: "fixture-revision", functionalResult: result,
-      evidence: "Manual functional fixture check", automatedEvidence: "Fixture regression passed",
-      results: [{ result, evidence: "Observed fixture result" }],
+  await t.test("Engineering, testing and failed retests use ordinary tickets and one bug", async () => {
+    const project = await request("/projects", { method: "POST", body: { name: "Conventional SDLC fixture" }, status: 201 });
+    const work = "/projects/" + project._id + "/work";
+    const addWork = (body, options) => request(work, { method: "POST", status: 201, body, ...options });
+    const detail = item => request(work + "/" + item.id);
+    const patch = (item, body, options) => request(work + "/" + item.id, {
+      method: "PATCH", body: { ...body, version: item.version }, ...options,
     });
-    const criterion = [{ text: "The functional check passes", done: false }];
-    const solo = await fixture("self_permitted", "automatic");
-    const release = await solo.make({ title: "Release", type: "release" });
-    const start = await solo.make({ title: "First check", status: "review", parentId: release.id, criteria: criterion });
-    const next = await solo.make({ title: "Dependent check", status: "review", parentId: release.id, criteria: criterion, prerequisiteIds: [start.id] });
-    await solo.make({ title: "Bypass", status: "done" }, 409);
-    await request(solo.work + "/" + start.id, {
-      method: "PATCH", body: { version: start.version, status: "done" }, status: 409,
+    const release = await addWork({ title: "Lifecycle release", type: "release" });
+    const story = await addWork({ title: "Lifecycle story", type: "story", parentId: release.id });
+    const engineering = await addWork({ title: "Implement export", priority: "high", discipline: "engineering", parentId: story.id, status: "ready" });
+    const testing = await addWork({ title: "Test export", discipline: "qa", parentId: story.id, status: "ready",
+      prerequisiteIds: [engineering.id] });
+    assert.equal((await detail(testing)).readyToStart, false);
+    await patch(testing, { status: "in_progress" }, { status: 409 });
+    const implemented = await patch(await patch(engineering, { status: "in_progress" }), { status: "done" });
+    assert.equal((await detail(testing)).readyToStart, true);
+    const activeTesting = await patch(testing, { status: "in_progress" });
+    const bug = await addWork({ title: "Export drops commas", type: "bug", testingTaskId: testing.id, parentId: story.id,
+      reproduction: "Export a label containing commas", expected: "Commas remain", actual: "Commas are lost", severity: "major" });
+    await patch(activeTesting, { status: "done" }, { status: 409 });
+    await patch(bug, { status: "done" }, { status: 409 });
+    const correct = async (item, revision) => patch(await patch(item, { status: "in_progress" }), {
+      status: "review", implementationRevision: revision, implementationEvidence: "Updated the export test and parser",
     });
-    const pending = await solo.post(next, "verification", evidence());
-    assert.equal(pending.status, "review");
-    const failed = await solo.post(start, "verification", evidence("fail"));
-    assert.equal(failed.status, "review");
-    assert.equal((await solo.get(start)).verification.outcome, "fail");
-    const passing = evidence();
-    const completions = await Promise.all([
-      solo.post(failed, "verification", passing),
-      solo.post(failed, "verification", passing),
-    ]);
-    assert.ok(completions.every(item => item.status === "done"));
-    const accepted = await solo.get(start);
-    assert.equal(accepted.activity.filter(entry => entry.type === "accepted").length, 1);
-    assert.equal(accepted.verification.actorId, String(owner._id));
-    assert.equal(accepted.verification.method, "self_verification");
-    assert.deepEqual((await solo.get(release)).progress, { done: 2, total: 2 });
-    assert.equal((await solo.get(next)).status, "done");
-    await request(solo.work + "/" + start.id, { method: "PATCH", body: { version: accepted.version, status: "in_progress" } });
-    assert.equal((await solo.get(next)).complete, false);
-
-    const collaborative = await fixture("self_permitted", "automatic", "worker");
-    const work = await collaborative.make({
-      title: "Assigned worker check", assigneeId: String(member._id), status: "review", criteria: criterion,
+    const verify = (item, testedRevision, outcome, options) => request(work + "/" + item.id + "/verification", {
+      method: "POST", body: { version: item.version, testedRevision, outcome, evidence: "Ran export regression",
+        operationId: randomUUID() }, ...options,
     });
-    assert.equal((await collaborative.post(work, "verification", evidence(), { user: member })).status, "done");
-    await request(collaborative.work + "/" + start.id, { user: member, status: 404 });
-
-    const strict = await fixture("independent", "automatic", "qa");
-    const strictWork = await strict.make({ title: "Independent check", status: "review", criteria: criterion });
-    await strict.post(strictWork, "verification", evidence(), { status: 403 });
-    assert.equal((await strict.post(strictWork, "verification", evidence(), { user: member })).status, "done");
-    assert.equal((await strict.get(strictWork)).verification.method, "independent_qa");
-
-    const manual = await fixture("self_permitted", "owner", "worker");
-    const manualWork = await manual.make({
-      title: "Manual gate", assigneeId: String(member._id), status: "review", criteria: criterion,
-    });
-    const verified = await manual.post(manualWork, "verification", evidence(), { user: member });
-    assert.equal(verified.status, "review");
-    await manual.post(verified, "acceptance", {}, { user: member, status: 403 });
-    assert.equal((await manual.post(verified, "acceptance", {})).status, "done");
-
-    const manualPrerequisite = await manual.make({ title: "Manual prerequisite", status: "review", criteria: criterion });
-    const prerequisitePassed = await manual.post(manualPrerequisite, "verification", evidence());
-    const prerequisiteDone = await manual.post(prerequisitePassed, "acceptance", {});
-    const waitingForOwner = await manual.make({
-      title: "Previously verified while prerequisite was Done", status: "review",
-      prerequisiteIds: [manualPrerequisite.id], criteria: criterion,
-    });
-    await manual.post(waitingForOwner, "verification", evidence());
-    const reopenedManual = await request(manual.work + "/" + manualPrerequisite.id, {
-      method: "PATCH", body: { version: prerequisiteDone.version, status: "review" },
-    });
-    const reconfirmedManual = await manual.post(reopenedManual, "verification", evidence());
-    await manual.post(reconfirmedManual, "acceptance", {});
-    const staleReview = await manual.get(waitingForOwner);
-    assert.equal(staleReview.verification, null);
-    await manual.post(staleReview, "acceptance", {}, { status: 409 });
-    const freshReview = await manual.post(staleReview, "verification", evidence());
-    assert.equal((await manual.post(freshReview, "acceptance", {})).status, "done");
-
-
-    const both = await fixture("independent", "owner", "qa");
-    const gated = await both.make({ title: "Both gates", status: "review", criteria: criterion });
-    await both.post(gated, "acceptance", {}, { status: 409 });
-    const review = await both.post(gated, "verification", evidence(), { user: member });
-    await request(both.base + "/members/" + member._id, { method: "DELETE" });
-    await both.post(review, "verification", evidence(), { user: member, status: 404 });
-    await both.post(review, "acceptance", {}, { status: 409 });
-    await request(both.policy, { method: "PATCH", body: { verification: "self_permitted", acceptance: "automatic", revision: 1 } });
-    assert.equal((await both.get(gated)).status, "review");
-    assert.equal((await both.get(gated)).verification, null);
-    assert.equal((await request(both.policy)).history.length, 2);
-    assert.equal((await both.post(review, "verification", evidence())).status, "done");
-
-    const bug = await request("/bugs", {
-      method: "POST", body: { projectId: solo.base.split("/").at(-1), title: "Blocking defect", assignee: String(owner._id) }, status: 201,
-    });
-    const linked = await solo.make({ title: "Linked correction", type: "bug", status: "review", qaBugId: bug._id, criteria: criterion });
-    assert.equal((await solo.post(linked, "verification", evidence())).status, "review");
-    let revision = 0;
-    for (const state of ["accepted", "assigned", "correction", "retest", "verified"]) {
-      const quality = await request("/bugs/" + bug._id + "/quality", {
-        method: "PATCH", body: { state, revision, severity: "major", priority: "high", reason: "Retest fixture", testedRevision: "fixture-revision" },
-      });
-      revision = quality.revision;
-      if (state === "verified") assert.equal(quality.history.at(-1).method, "self_verification");
-    }
-    const retested = await solo.get(linked);
-    assert.equal(retested.status, "review");
-    assert.equal((await solo.post(retested, "verification", evidence())).status, "done");
-
-    const featureRelease = await solo.make({ title: "Workflow release", type: "release" });
-    const feature = await solo.make({ title: "Workflow feature", type: "story", parentId: featureRelease.id,
-      criteria: criterion, prerequisiteIds: [linked.id] });
-    const template = {
-      engineering: { title: "Implement feature", assigneeId: String(owner._id), priority: "high" },
-      qa: { title: "Verify feature", assigneeId: String(owner._id), priority: "critical" },
-    };
-    const put = (fixture, body) => request(fixture.work + "/templates/feature", { method: "PUT", body });
-    assert.equal((await put(solo, template)).version, 1);
-    assert.equal((await put(solo, template)).version, 1);
-    const applied = await solo.post(feature, "template", { template: "feature" });
-    assert.deepEqual((await solo.post(feature, "template", { template: "feature" })).workflow, applied.workflow);
-    const eligible = () => request(solo.work + "/eligible");
-    assert.deepEqual((await eligible()).map(item => item.workflow.kind), ["engineering"]);
-    const engineering = (await eligible())[0];
-    const claimId = randomUUID();
-    const competing = await Promise.allSettled([
-      solo.post(engineering, "claim", { claimId }, { body: { claimId } }),
-      solo.post(engineering, "claim", { claimId }, { body: { claimId } }),
-    ]);
-    assert.ok(competing.every(result => result.status === "fulfilled"));
-    const claimed = competing[0].value;
-    await solo.post(engineering, "claim", {}, { body: { claimId: randomUUID() }, status: 409 });
-    const deliver = (item, revision) => solo.post(item, "delivery", {
-      claimId: item.claim.id, testedRevision: revision, evidence: "Implementation and developer tests complete",
-    });
-    assert.equal((await deliver(claimed, "first")).status, "done");
-    assert.equal((await solo.get(feature)).complete, false);
-    const claim = item => solo.post(item, "claim", {}, { body: { claimId: randomUUID() } });
-    const qa = await claim((await eligible()).find(item => item.workflow.kind === "qa"));
-    const failedQa = await solo.post(qa, "verification", {
-      ...evidence("fail"), testedRevision: "first", claimId: qa.claim.id,
-      defect: { title: "Feature defect", reproduction: "Run acceptance check and observe failure." },
-    });
-    assert.ok(failedQa.workflow.defectId);
-    assert.equal((await solo.get(feature)).complete, false);
-    assert.deepEqual((await eligible()).map(item => item.workflow.kind), ["correction"]);
-    const correction = await claim((await eligible())[0]);
-    const delivered = await deliver(correction, "fixed");
-    assert.equal(delivered.workflow.defectId, failedQa.workflow.defectId);
-    assert.deepEqual((await eligible()).map(item => item.workflow.kind), ["qa"]);
-    const retest = await claim((await eligible())[0]);
-    await solo.post(retest, "verification", {
-      ...evidence(), testedRevision: "first", claimId: retest.claim.id,
-    }, { status: 409 });
-    const passed = await solo.post(retest, "verification", {
-      ...evidence(), testedRevision: "fixed", claimId: retest.claim.id,
-    });
-    assert.equal(passed.status, "done");
-    assert.equal((await solo.get(retest)).verification.method, "self_verification");
-    assert.equal((await solo.get(feature)).complete, true);
-    assert.equal((await solo.get(featureRelease)).complete, true);
-    const defectRecord = await request("/bugs/" + failedQa.workflow.defectId + "/quality");
-    assert.deepEqual(defectRecord.history.map(entry => entry.to), ["assigned", "retest", "verified"]);
-    assert.deepEqual(await eligible(), []);
-    const prerequisite = await solo.get(linked);
-    const dependencyUnderReview = await request(solo.work + "/" + linked.id, {
-      method: "PATCH", body: { version: prerequisite.version, status: "review" },
-    });
-    assert.equal((await solo.get(feature)).complete, false);
-    assert.deepEqual(await eligible(), []);
-    await solo.post(dependencyUnderReview, "verification", evidence());
-    const resumed = (await eligible()).filter(item => item.workflow?.featureId === feature.id);
-    assert.deepEqual(resumed.map(item => item.workflow.kind), ["engineering"]);
-
-    await request(strict.work + "/templates/feature", { method: "PUT", body: template, status: 409 });
-    await put(strict, { ...template, qa: { ...template.qa, assigneeId: String(member._id) } });
-    const strictFeature = await strict.make({ title: "Strict workflow feature", type: "story", criteria: criterion });
-    const strictApplied = await strict.post(strictFeature, "template", { template: "feature" });
-    const strictEngineering = await strict.get({ id: strictApplied.workflow.engineeringId });
-    const strictClaim = await strict.post(strictEngineering, "claim", {}, { body: { claimId: randomUUID() } });
-    await strict.post(strictClaim, "delivery", { claimId: strictClaim.claim.id, testedRevision: "strict", evidence: "Engineering complete" });
-    const strictQa = await strict.get({ id: strictApplied.workflow.qaId });
-    await strict.post(strictQa, "claim", {}, { body: { claimId: randomUUID() }, status: 409 });
-    const reviewerClaim = await strict.post(strictQa, "claim", {}, { user: member, body: { claimId: randomUUID() } });
-    const reviewed = await strict.post(reviewerClaim, "verification", {
-      ...evidence(), testedRevision: "strict", claimId: reviewerClaim.claim.id,
-    }, { user: member });
-    assert.equal(reviewed.status, "done");
-    assert.equal((await strict.get(strictQa)).verification.method, "independent_qa");
-    await request(strict.work + "/eligible", { user: outsider, status: 404 });
-
+    const inQA = await patch(await correct(await patch(bug, { status: "ready" }), "r1"), { status: "in_qa" });
+    await verify(inQA, "wrong", "pass", { status: 409 });
+    await verify(inQA, "r1", "pass", { user: outsider, status: 404 });
+    const failed = await verify(inQA, "r1", "fail");
+    assert.equal(failed.id, bug.id);
+    assert.equal(failed.status, "ready");
+    assert.equal((await request(work)).items.length, 5);
+    const retest = await patch(await correct(failed, "r2"), { status: "in_qa" });
+    const closed = await verify(retest, "r2", "pass");
+    assert.equal(closed.status, "done");
+    assert.deepEqual(closed.activity.filter(entry => entry.type === "verification_recorded")
+      .map(entry => [entry.outcome, entry.testedRevision, entry.method, entry.actorId]),
+    [["fail", "r1", "self_verification", String(owner._id)], ["pass", "r2", "self_verification", String(owner._id)]]);
+    const completed = await patch(await detail(testing), { status: "done" });
+    assert.equal((await detail(story)).complete, true);
+    assert.deepEqual((await detail(release)).progress, { done: 1, total: 1 });
+    await patch(implemented, { status: "ready" });
+    assert.equal((await detail(completed)).complete, false);
+    assert.deepEqual((await detail(release)).progress, { done: 0, total: 1 });
   });
 
   await t.test("Lifecycle actions preserve evidence, links, and ticket identity", async () => {
@@ -478,7 +312,7 @@ test("Squash work persists with membership, graph integrity, history and existin
     await request(base + "/archive", { method: "PATCH", body: { archived: true } });
     await request(work, { user: member });
     await request(work, { method: "POST", body: { title: "Blocked write" }, status: 409 });
-    await request("/bugs", { method: "POST", body: { projectId: project._id, title: "Blocked defect" }, status: 409 });
+    await request(work, { method: "POST", body: { title: "Blocked defect", type: "bug" }, status: 409 });
     await request(base, { method: "DELETE", body: { confirmName: project.name }, status: 409 });
     await request(base + "/archive", { method: "PATCH", body: { archived: false } });
     await create({ title: "Restored project write" });
@@ -489,7 +323,7 @@ test("Squash work persists with membership, graph integrity, history and existin
     await request("/projects/" + empty._id, { status: 404 });
   });
 
-  await t.test("Invite acceptance and migrated evidence honor project boundaries", async () => {
+  await t.test("Invite acceptance and ticket evidence honor project boundaries", async () => {
     const project = await request("/projects", { method: "POST", body: { name: "Onboarding fixture" }, status: 201 });
     const base = "/projects/" + project._id;
     const invite = (email, role = "worker") => request(base + "/invitations", {
@@ -521,41 +355,17 @@ test("Squash work persists with membership, graph integrity, history and existin
     await accept(expired.token, outsider, 404);
     await request(base + "/invitations", { user: fresh, method: "POST", body: { email: member.email, role: "qa" }, status: 403 });
 
-    const defect = await request("/bugs", {
-      method: "POST", body: { projectId: project._id, title: "Legacy evidence fixture" }, status: 201,
-    });
-    const note = await request("/comments", {
-      method: "POST", body: { bugId: defect._id, text: "Legacy evidence",
-        attachments: ["https://legacy.example/evidence"] }, status: 201,
-    });
-    const comments = "/comments?bugId=" + defect._id;
-    assert.equal((await request(comments, { user: fresh }))[0].evidence[0].kind, "legacy");
-    const evidence = () => {
-      const form = new FormData();
-      form.append("file", new Blob(["exact evidence bytes"]), "legacy.txt");
-      return form;
-    };
-    const migrate = "/comments/" + note._id + "/evidence/0";
-    await request(migrate, { user: outsider, method: "POST", body: evidence(), status: 404 });
-    await request(migrate, { user: fresh, method: "POST", body: evidence(), status: 403 });
-    const protectedCopy = await request(migrate, { method: "POST", body: evidence(), status: 201 });
-    assert.equal((await request(migrate, { method: "POST", body: evidence(), status: 201 })).path, protectedCopy.path);
-    const download = protectedCopy.path.replace(/^\/squash/, "");
-    const projected = (await request(comments, { user: fresh }))[0];
-    assert.equal(projected.evidence[0].kind, "protected");
-    assert.equal(projected.attachments[0], protectedCopy.path);
-    assert.ok(!JSON.stringify(projected).includes("https://legacy.example/evidence"));
-    const bytes = await request(download, { user: fresh, raw: true });
-    assert.equal(await bytes.text(), "exact evidence bytes");
+    const ticket = await request(base + "/work", { method: "POST", body: { title: "QA evidence fixture", type: "bug" }, status: 201 });
+    const form = new FormData();
+    form.append("file", new Blob(["exact evidence bytes"]), "evidence.txt");
+    const uploads = base + "/work/" + ticket.id + "/attachments";
+    const attachment = await request(uploads, { method: "POST", body: form, status: 201 });
+    const download = uploads + "/" + attachment.id;
+    assert.equal(await (await request(download, { user: fresh, raw: true })).text(), "exact evidence bytes");
     await request(download, { user: outsider, status: 404 });
     await request(base + "/members/" + fresh._id, { method: "DELETE" });
     await accept(first.token, fresh, 404);
     await request(download, { user: fresh, status: 404 });
-    await request(comments, { user: fresh, status: 404 });
-    await request("/comments/" + note._id, { method: "DELETE" });
-    await request(download, { status: 404 });
-    const { Attachment } = require("../../src/modules/squash/work/model");
-    assert.equal(await Attachment.exists({ _id: protectedCopy.path.split("/").at(-1) }), null);
   });
 
   await t.test("Public demonstration publishes only explicitly selected snapshot fields", async () => {

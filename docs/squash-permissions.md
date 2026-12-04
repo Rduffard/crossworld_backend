@@ -26,33 +26,17 @@ on protected direct project paths. Unauthenticated protected requests receive
 | PATCH and DELETE P/members/:memberId | Change or revoke a non-owner role | Denied | Denied | Denied | Denied |
 | POST P/work/members | Compatibility grant of worker, preserving any existing role | Denied | Denied | Denied | Denied |
 | GET P/work and P/work/:id | Read work, rollups, and ticket discussions/history | Read | Read | Read | Denied |
-| POST P/work | Create tickets and planning containers | Create actionable work for self or unassigned | Denied | Denied | Denied |
-| PATCH P/work/:id | Edit, assign, plan, and revalidate | Edit or revalidate assigned actionable work | Denied | Denied | Denied |
+| POST P/work | Create tickets and planning containers | Create actionable work for self or unassigned | Create bugs and testing tasks for self or unassigned | Denied | Denied |
+| PATCH P/work/:id | Edit, assign, plan, and revalidate | Edit or revalidate assigned actionable work | Edit assigned testing tasks and triage bugs | Denied | Denied |
 | POST P/work/:id/comments and P/work/:id/attachments | Comment and submit evidence | Same | Same | Denied | Denied |
 | GET P/work/:id/attachments/:attachmentId | Download managed evidence | Same | Same | Same | Denied |
 | GET /bugs, with optional project filter | Only accessible projects | Same | Same | Same | Empty list or 404 for explicit project |
-| POST /bugs | Create Open defect | Denied | Create Open defect | Denied | Denied |
-| GET /bugs/:bugId/quality | Read quality decisions and evidence | Denied | Read quality decisions and evidence | Denied | Denied |
-| PATCH /bugs/:bugId/quality | Authorized quality transition and independent verification | Denied | Same as owner | Denied | Denied |
-| GET /comments?bugId=:id | Read defect discussion | Same | Same | Same | Denied |
-| POST /comments | Add defect discussion and evidence links | Same | Same | Denied | Denied |
-| DELETE /comments/:commentId | Delete own comment | Same | Same | Denied | Denied |
+| POST P/work/:id/verification | Record bug or testing results | Denied | Record bug or assigned testing results | Denied | Denied |
 
-Workers cannot change assignees, type, QA link, hierarchy, sprint,
-prerequisites, or planned dates on existing work. Dependency revalidation
-does not constitute independent QA. Verified and Closed quality transitions
-require separation from known implementation. Existing defect assignments,
-correction activity and current or historical linked work provide the
-available implementation provenance. Off-system historical contributions
-without corresponding records still require human review.
-
-Eligible defect assignees are existing accounts with the project owner or
-worker role. An explicit null clears the assignment. Only owner and QA
-reviewer actors can create defects or edit them through the quality API.
-Assignment changes follow the same quality revision check and retain prior
-assignees for independent review. Membership changes preserve existing
-defect assignments. Reads include a display name for current project
-members with a live account.
+Workers cannot change assignees, discipline, type, hierarchy, sprint,
+prerequisites or planned dates on existing work. QA and owners record bug
+validation. Recorded implementation determines self-verification or
+independent QA attribution. Membership changes preserve historical assignees.
 
 ## Publication and existing records
 

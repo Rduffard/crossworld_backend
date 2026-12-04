@@ -3,7 +3,7 @@ const { roleFor } = require("../access");
 const ConflictError = require("../../../core/errors/conflict-error");
 const NotFoundError = require("../../../core/errors/not-found-error");
 
-async function acceptanceTransaction(req, callback) {
+async function projectTransaction(req, callback) {
   return Project.db.transaction(async session => {
     // Serialize against membership changes, including revocation during the request.
     const project = await Project.findOneAndUpdate(
@@ -17,4 +17,4 @@ async function acceptanceTransaction(req, callback) {
   });
 }
 
-module.exports = acceptanceTransaction;
+module.exports = projectTransaction;

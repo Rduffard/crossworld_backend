@@ -14,9 +14,6 @@ const {
   updateProject, // ✅
 } = require("./controller");
 
-const { getPolicy, setPolicy } = require("./verification");
-router.get("/:projectId/verification-policy", auth, getPolicy);
-router.patch("/:projectId/verification-policy", auth, setPolicy);
 
 const { updateArchive, deleteArchivedProject } = require("./lifecycle");
 router.patch("/:projectId/archive", auth, updateArchive);
