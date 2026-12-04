@@ -7,6 +7,8 @@ stage="$3"
 cd "$root"
 [[ "$stage" == "$root"/.release.* && -d "$stage" ]]
 files=(src node_modules package.json package-lock.json)
+squash_migration=src/modules/squash/migrate-consolidation.cjs
+squash_backup_ref="$stage/squash-backup.path"
 
 health() {
   [[ "$(curl -fsS --max-time 3 http://127.0.0.1:3001/healthz)" == OK ]]
@@ -15,6 +17,18 @@ health() {
 restore() {
   echo 'Restoring previous backend files and PM2 process.' >&2
   pm2 stop crossworld_backend
+  if [[ -s "$squash_backup_ref" ]]; then
+    local backup migration
+    backup="$(< "$squash_backup_ref")"
+    if [[ -s "$backup" ]]; then
+      migration="$stage/$squash_migration"
+      if [[ ! -f "$migration" ]]; then migration="$root/$squash_migration"; fi
+      if ! NODE_PATH="$stage/node_modules:$root/node_modules" NODE_ENV=production node "$migration" --rollback "$backup"; then
+        echo 'Squash data recovery requires inspection. The database backup and staged runtime were retained.' >&2
+        return 1
+      fi
+    fi
+  fi
   for file in "${files[@]}"; do
     if [[ -e "$stage/previous/$file" ]]; then
       if [[ -e "$file" ]]; then mv "$file" "$stage/failed-$file"; fi
@@ -47,6 +61,14 @@ case "$action" in
     trap 'status=$?; if [[ "$status" != 0 ]]; then restore; fi; exit "$status"' EXIT
     # Stop first so the old process cannot read partially swapped dependencies.
     pm2 stop crossworld_backend
+    # The conventional Squash release is the only deployment that needs this data cutover.
+    if [[ -f "$stage/$squash_migration" ]] &&
+      grep -Fxq 'ca3049b49f42f72664f9521d1d5f4f65a9a93e8b' src/release-revision.txt; then
+      install -d -m 700 "$HOME/.squash-migration-backups"
+      backup_dir="$(mktemp -d "$HOME/.squash-migration-backups/cutover.XXXXXXXX")"
+      printf '%s\n' "$backup_dir/before.ejson" > "$squash_backup_ref"
+      NODE_ENV=production node "$stage/$squash_migration" --apply "$backup_dir/before.ejson"
+    fi
     for file in "${files[@]}"; do
       mv "$file" "$stage/previous/$file"
       mv "$stage/$file" "$file"
