@@ -38,7 +38,7 @@ async function deleteArchivedProject(req, res) {
     const graph = await Graph.findById(project._id).session(session).lean();
     const prior = current.accessHistory.some(entry => !["archive", "restore"].includes(entry.action));
     if (current.visibility === "public" || current.members.some(member => String(member) !== String(current.owner)) ||
-        prior || graph?.items.length || graph?.policyHistory?.length ||
+        prior || graph?.items.length ||
         await Invitation.exists({ projectId: project._id }).session(session) ||
         await Attachment.exists({ projectId: project._id }).session(session)) {
       throw new ConflictError("Permanent deletion is available for empty private projects without work, members or evidence history. Keep this project archived.");

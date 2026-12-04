@@ -142,8 +142,9 @@ test("Squash role isolation, publication, revocation and independent QA", async 
   await call(verification, { token: viewer, method: "POST", body: result, status: 403 });
   const closed = await json(verification, { token: reviewer, method: "POST", body: result });
   assert.equal(closed.activity.find(entry => entry.type === "verification_recorded").method, "independent_qa");
-  assert.deepEqual(await json(bugs, { token: outsider }), []);
-  assert.equal((await json(bugs, { token: reviewer }))[0]._id, defect.id);
+  await call(bugs, { token: outsider, status: 404 });
+  await call(bugs, { token: reviewer, status: 404 });
+  assert.equal((await json(work, { token: reviewer })).items.find(item => item.id === defect.id).status, "done");
   await call(bugs + "?projectId=" + project._id, { token: outsider, status: 404 });
   await call(defectPath + "/comments", { token: reviewer, method: "POST", body: { text: "QA evidence" }, status: 201 });
 
@@ -165,7 +166,7 @@ test("Squash role isolation, publication, revocation and independent QA", async 
   for (const token of [reviewer, current, compatibility]) {
     await call(itemPath, { token, status: 404 });
     await call(download, { token, status: 404 });
-    assert.deepEqual(await json(bugs, { token }), []);
+    await call(work, { token, status: 404 });
   }
   await call(members + "/" + users[1]._id, { token: owner, method: "DELETE" });
   const latest = await json(itemPath, { token: owner });

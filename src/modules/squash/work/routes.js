@@ -12,7 +12,7 @@ const { addMember } = require("../projects/membership");
 const projectTransaction = require("./transaction");
 const User = require("../../users/model");
 const { Graph, Attachment } = require("./model");
-const { parents, validateGraph, projectWork } = require("./graph");
+const { parents, planningTypes, validateGraph, projectWork } = require("./graph");
 const { ensureActive, registerLifecycle } = require("./lifecycle");
 
 const objectId = Joi.string().hex().length(24).lowercase();
@@ -40,8 +40,6 @@ const fields = {
   priority: Joi.string().valid("low", "medium", "high", "critical"),
   assigneeId: objectId.allow(null),
   parentId: itemId.allow(null),
-  sprintId: itemId.allow(null),
-  qaBugId: Joi.valid(null),
   discipline: Joi.string().valid("engineering", "qa"),
   severity: Joi.string().valid("minor", "moderate", "major", "critical"),
   reproduction: Joi.string().trim().allow("").max(6000),
@@ -69,7 +67,6 @@ const create = Joi.object({
   description: fields.description.default(""),
   assigneeId: fields.assigneeId.default(null),
   parentId: fields.parentId.default(null),
-  sprintId: fields.sprintId.default(null),
 
   prerequisiteIds: fields.prerequisiteIds.default([]),
   labels: fields.labels.default([]),
@@ -215,7 +212,7 @@ registerLifecycle(router, { parse, mutate, projectTransaction, event, itemId, fi
 router.get("/", async (req, res) => {
   const graph = await Graph.findById(req.project._id).lean();
   const actorId = String(req.user._id);
-  const etag = `"squash-work-v2-${actorId}-${req.project._id}-${graph?.revision || 0}-${req.project.updatedAt.getTime()}"`;
+  const etag = `"squash-work-v3-${actorId}-${req.project._id}-${graph?.revision || 0}-${req.project.updatedAt.getTime()}"`;
   res.vary("Authorization");
   res.set("ETag", etag);
   if (req.fresh) return res.sendStatus(304);
@@ -234,7 +231,7 @@ router.get("/", async (req, res) => {
 
 router.post("/", async (req, res) => {
 
-  const { qaBugId, ...input } = parse(create, req.body);
+  const input = parse(create, req.body);
   const action = req.projectRole === "qa" && (input.type === "bug" || input.discipline === "qa") ? "createDefect" : "createWork";
   permit(req.projectRole, action);
   const header = req.get("Idempotency-Key");
@@ -242,13 +239,13 @@ router.post("/", async (req, res) => {
   const actorId = String(req.user._id);
   // Joi normalizes fields and defaults before hashing. Sort object keys at
   // each level so semantically identical JSON object order replays safely.
-  const hash = key && createHash("sha256").update(JSON.stringify({ ...input, qaBugId: qaBugId ?? null }, (_field, value) =>
+  const hash = key && createHash("sha256").update(JSON.stringify(input, (_field, value) =>
     value && typeof value === "object" && !Array.isArray(value)
       ? Object.fromEntries(Object.keys(value).sort().map(name => [name, value[name]]))
       : value)).digest("hex");
   const result = await editGraph(req, action, (items, { createOperations, now }) => {
     if (req.projectRole !== "owner" &&
-        (["sprint", "epic", "release", "milestone"].includes(input.type) ||
+        (planningTypes.has(input.type) ||
          (input.assigneeId && input.assigneeId !== actorId))) {
       throw new ForbiddenError("Workers can create actionable work assigned to themselves or left unassigned.");
     }
@@ -292,13 +289,12 @@ router.get("/:id", async (req, res) => {
 router.patch("/:id", async (req, res) => {
   const action = req.projectRole === "qa" ? "reviewDefect" : "editWork";
   permit(req.projectRole, action);
-  const { version, revalidate, qaBugId, reason, implementationRevision, implementationEvidence, ...input } = parse(Joi.object({
+  const { version, revalidate, reason, implementationRevision, implementationEvidence, ...input } = parse(Joi.object({
     ...fields,
     reason: Joi.string().trim().min(1).max(2000),
     revalidate: Joi.boolean().valid(true),
     version: Joi.number().integer().positive().required(),
   }).min(2), req.body);
-  void qaBugId;
   let completing;
   const result = await editGraph(req, action, items => {
     const item = ensureActive(findItem(items, req.params.id));
@@ -310,9 +306,9 @@ router.patch("/:id", async (req, res) => {
       if (!editingTesting && !reviewingBug) throw new ForbiddenError("QA can edit assigned testing tasks and triage or review bugs.");
     }
     if (req.projectRole !== "owner" && !(req.projectRole === "qa" && item.type === "bug")) {
-      const planningFields = ["type", "assigneeId", "parentId", "sprintId", "discipline", "prerequisiteIds", "startDate", "dueDate"];
+      const planningFields = ["type", "assigneeId", "parentId", "discipline", "prerequisiteIds", "startDate", "dueDate"];
       if (item.assigneeId !== String(req.user._id) ||
-        ["sprint", "epic", "release", "milestone"].includes(item.type) ||
+        planningTypes.has(item.type) ||
         planningFields.some(key => key in input && JSON.stringify(input[key]) !== JSON.stringify(key === "discipline" ? item[key] || "engineering" : item[key]))) {
         throw new ForbiddenError("Workers can edit assigned actionable work. Project planning and assignment require an owner.");
       }
@@ -390,7 +386,7 @@ router.post("/:id/verification", async (req, res) => {
     }
     if (item.version !== input.version) throw new ConflictError("This item changed. Refresh before recording verification.");
     if (item.type === "bug" && item.status !== "in_qa") throw new ConflictError("Move the bug to In QA before validating.");
-    if (item.type !== "bug" && (item.discipline !== "qa" || ["sprint", "epic", "release", "milestone"].includes(item.type))) throw new ConflictError("Record verification on a bug or testing task.");
+    if (item.type !== "bug" && (item.discipline !== "qa" || planningTypes.has(item.type))) throw new ConflictError("Record verification on a bug or testing task.");
     if (item.type !== "bug" && req.projectRole === "qa" && item.assigneeId !== actor) {
       throw new ForbiddenError("Only the assigned QA member can verify this testing task.");
     }

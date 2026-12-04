@@ -10,7 +10,7 @@ function ensureActive(item) {
 
 function isolatedLeaf(items, item) {
   return !item.testingTaskId && !items.some(other =>
-    other.testingTaskId === item.id || other.parentId === item.id || other.sprintId === item.id || other.prerequisiteIds.includes(item.id));
+    other.testingTaskId === item.id || other.parentId === item.id || other.prerequisiteIds.includes(item.id));
 }
 
 function registerLifecycle(router, { parse, mutate, projectTransaction, event, itemId, findItem, permit }) {
@@ -41,7 +41,7 @@ function registerLifecycle(router, { parse, mutate, projectTransaction, event, i
         title: ("Copy of " + source.title).slice(0, 140), description: source.description,
         priority: source.priority, status: "backlog", assigneeId: null,
         parentId: source.type === "subtask" ? source.parentId : null,
-        sprintId: null, discipline: source.discipline, prerequisiteIds: [], labels: source.labels,
+        discipline: source.discipline, prerequisiteIds: [], labels: source.labels,
         criteria: source.criteria.map(({text}) => ({text, done:false})), estimate: source.estimate,
         startDate: null, dueDate: null, updatedAt: entry.at, createdAt: entry.at,
         comments: [], attachments: [], activity: [entry],
@@ -61,7 +61,7 @@ function registerLifecycle(router, { parse, mutate, projectTransaction, event, i
       if (Boolean(item.archivedAt) === archived) return { unchangedTicket: item };
       if (item.version !== version) throw new ConflictError("This work item changed. Refresh it before continuing.");
       if (archived && !isolatedLeaf(items, item)) {
-        throw new ConflictError("Remove dependent, child, sprint, or QA relationships before archiving this item.");
+        throw new ConflictError("Remove dependent, child, or QA relationships before archiving this item.");
       }
       const entry = event(req, archived ? "archived" : "restored");
       Object.assign(item, { archivedAt: archived ? entry.at : null,

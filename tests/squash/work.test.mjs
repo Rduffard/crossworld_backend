@@ -60,18 +60,23 @@ test("Squash work persists with membership, graph integrity, history and convent
 
   const milestone = await add({ title: "Foundation", type: "milestone" });
   const release = await add({ title: "First release", type: "release", parentId: milestone.id });
-  const epic = await add({ title: "Work management", type: "epic", parentId: release.id });
-  const story = await add({ title: "A shared board", type: "story", parentId: epic.id });
-  const sprint = await add({ title: "Sprint one", type: "sprint", startDate: "2026-11-30", dueDate: "2026-12-14" });
-  const first = await add({ title: "Backend", parentId: story.id, assigneeId: String(member._id), sprintId: sprint.id });
+  const objective = await add({ title: "Work management", type: "objective", parentId: release.id });
+  const parentTask = await add({ title: "A shared board", type: "task", parentId: objective.id });
+  const first = await add({ title: "Backend", parentId: parentTask.id, assigneeId: String(member._id) });
   const leaf = await add({ title: "Store task data", type: "subtask", parentId: first.id });
   const second = await add({
-    title: "Frontend", parentId: story.id, prerequisiteIds: [first.id], status: "ready",
+    title: "Frontend", parentId: parentTask.id, prerequisiteIds: [first.id], status: "ready",
     labels: ["delivery"], estimate: 2.5, criteria: [{ text: "Works on mobile", done: false }],
   }, { user: member });
   await edit(first, { prerequisiteIds: [second.id] }, { status: 400 });
-  await edit(leaf, { prerequisiteIds: [story.id] }, { status: 400 });
-  await edit(second, { parentId: sprint.id }, { status: 400 });
+  await edit(leaf, { prerequisiteIds: [parentTask.id] }, { status: 400 });
+  assert.match((await edit(parentTask, { parentId: first.id }, { status: 400 })).message, /Circular hierarchy/);
+  await edit(second, { parentId: leaf.id }, { status: 400 });
+  await add({ title: "Invalid type", type: "sprint" }, { status: 400 });
+  await add({ title: "Invalid type", type: "epic" }, { status: 400 });
+  await add({ title: "Invalid type", type: "story" }, { status: 400 });
+  await add({ title: "Invalid sprint field", sprintId: null }, { status: 400 });
+  await add({ title: "Invalid defect field", qaBugId: null }, { status: 400 });
   await edit(second, { assigneeId: String(outsider._id) }, { status: 400 });
   await edit(second, { dueDate: "2026-02-30" }, { status: 400 });
   const initial = await request(root, { user: member });
@@ -110,7 +115,8 @@ test("Squash work persists with membership, graph integrity, history and convent
   const detail = await request(root + "/" + second.id, { user: member });
   assert.equal(detail.comments[0].text, "Reviewed the board");
   assert.deepEqual(detail.activity.map(event => event.type), ["created", "commented"]);
-  assert.equal((await request("/bugs?projectId=" + project._id))[0]._id, bug.id);
+  await request("/bugs?projectId=" + project._id, { status: 404, raw: true });
+  assert.equal((await request(root)).items.find(item => item.id === bug.id).type, "bug");
 
   await t.test("B01 rejects Done while a prerequisite is incomplete", async () => {
     const prerequisite = await add({ title: "Unfinished prerequisite" });
@@ -141,13 +147,12 @@ test("Squash work persists with membership, graph integrity, history and convent
     assert.equal((await detail(downstream.id)).complete, true);
   });
 
-  await t.test("B01 rolls up inherited prerequisites and deduplicates sprint work", async () => {
+  await t.test("B01 rolls up inherited prerequisites through nested Tasks and Objectives", async () => {
     const gate = await add({ title: "Inherited gate" });
-    const iteration = await add({ title: "Sprint scope", type: "sprint" });
-    const container = await add({ title: "Release scope", type: "release", prerequisiteIds: [gate.id], sprintId: iteration.id });
-    const nested = await add({ title: "Nested story", type: "story", parentId: container.id });
-    const task = await add({ title: "Nested task", parentId: nested.id, sprintId: iteration.id });
-    const empty = await add({ title: "Empty planning", type: "epic", parentId: container.id });
+    const container = await add({ title: "Release scope", type: "release", prerequisiteIds: [gate.id] });
+    const nested = await add({ title: "Parent task", parentId: container.id });
+    const task = await add({ title: "Nested task", parentId: nested.id });
+    const empty = await add({ title: "Empty planning", type: "objective", parentId: container.id });
     await edit(task, { status: "done" }, { status: 409 });
     await edit(gate, { status: "done" });
     await edit(task, { status: "done" });
@@ -155,7 +160,7 @@ test("Squash work persists with membership, graph integrity, history and convent
     assert.equal((await detail(empty.id)).complete, false);
     assert.deepEqual((await detail(empty.id)).progress, { done: 0, total: 0 });
     assert.equal((await detail(container.id)).complete, true);
-    assert.deepEqual((await detail(iteration.id)).progress, { done: 1, total: 1 });
+    assert.deepEqual((await detail(container.id)).progress, { done: 1, total: 1 });
 
     const { Graph } = require("../../src/modules/squash/work/model");
     const history = await add({ title: "Legacy Done with blocked dependency", prerequisiteIds: [peerA.id] });
@@ -223,16 +228,16 @@ test("Squash work persists with membership, graph integrity, history and convent
       method: "PATCH", body: { ...body, version: item.version }, ...options,
     });
     const release = await addWork({ title: "Lifecycle release", type: "release" });
-    const story = await addWork({ title: "Lifecycle story", type: "story", parentId: release.id });
-    const engineering = await addWork({ title: "Implement export", priority: "high", discipline: "engineering", parentId: story.id, status: "ready" });
-    const testing = await addWork({ title: "Test export", discipline: "qa", parentId: story.id, status: "ready",
+    const parentTask = await addWork({ title: "Export delivery", parentId: release.id });
+    const engineering = await addWork({ title: "Implement export", priority: "high", discipline: "engineering", parentId: parentTask.id, status: "ready" });
+    const testing = await addWork({ title: "Test export", discipline: "qa", parentId: parentTask.id, status: "ready",
       prerequisiteIds: [engineering.id] });
     assert.equal((await detail(testing)).readyToStart, false);
     await patch(testing, { status: "in_progress" }, { status: 409 });
     const implemented = await patch(await patch(engineering, { status: "in_progress" }), { status: "done" });
     assert.equal((await detail(testing)).readyToStart, true);
     const activeTesting = await patch(testing, { status: "in_progress" });
-    const bug = await addWork({ title: "Export drops commas", type: "bug", testingTaskId: testing.id, parentId: story.id,
+    const bug = await addWork({ title: "Export drops commas", type: "bug", testingTaskId: testing.id, parentId: parentTask.id,
       reproduction: "Export a label containing commas", expected: "Commas remain", actual: "Commas are lost", severity: "major" });
     await patch(activeTesting, { status: "done" }, { status: 409 });
     await patch(bug, { status: "done" }, { status: 409 });
@@ -257,7 +262,7 @@ test("Squash work persists with membership, graph integrity, history and convent
       .map(entry => [entry.outcome, entry.testedRevision, entry.method, entry.actorId]),
     [["fail", "r1", "self_verification", String(owner._id)], ["pass", "r2", "self_verification", String(owner._id)]]);
     const completed = await patch(await detail(testing), { status: "done" });
-    assert.equal((await detail(story)).complete, true);
+    assert.equal((await detail(parentTask)).complete, true);
     assert.deepEqual((await detail(release)).progress, { done: 1, total: 1 });
     await patch(implemented, { status: "ready" });
     assert.equal((await detail(completed)).complete, false);
@@ -273,7 +278,7 @@ test("Squash work persists with membership, graph integrity, history and convent
       method: "PATCH", body: { version: item.version, archived }, ...options,
     });
     await request(base + "/members", { method: "POST", body: { email: member.email, role: "worker" } });
-    const parent = await create({ title: "Parent", type: "story" });
+    const parent = await create({ title: "Parent" });
     const source = await create({
       title: "Source", parentId: parent.id, description: "Copy this requirement",
       assigneeId: String(member._id), criteria: [{ text: "Check this", done: true }],
