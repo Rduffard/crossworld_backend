@@ -27,15 +27,15 @@ async function updateArchive(req, res) {
   res.send(expose(result, req.user._id));
 }
 
-async function deleteArchivedProject(req, res) {
+async function deleteProject(req, res) {
   const { project } = await access(req.params.projectId, req.user._id, "administer");
-  if (req.body?.confirmPermanentDeletion !== true || req.body.confirmName !== project.name) {
-    throw new BadRequestError("Confirm permanent deletion and enter the exact project name.");
+  if (req.body?.confirmation !== "DELETE") {
+    throw new BadRequestError("Type DELETE to confirm permanent project deletion.");
   }
   await Project.db.transaction(async session => {
-    const filter = { _id: project._id, owner: req.user._id, name: req.body.confirmName, archivedAt: { $type: "date" } };
+    const filter = { _id: project._id, owner: req.user._id, name: project.name };
     const deleted = await Project.deleteOne(filter).session(session);
-    if (!deleted.deletedCount) throw new ConflictError("The project must be archived and the confirmation must match its current name.");
+    if (!deleted.deletedCount) throw new ConflictError("The project changed. Refresh project settings.");
     await Graph.deleteOne({ _id: project._id }).session(session);
     await Invitation.deleteMany({ projectId: project._id }).session(session);
     await Attachment.deleteMany({ projectId: project._id }).session(session);
@@ -43,4 +43,4 @@ async function deleteArchivedProject(req, res) {
   res.sendStatus(204);
 }
 
-module.exports = { updateArchive, deleteArchivedProject };
+module.exports = { updateArchive, deleteProject };

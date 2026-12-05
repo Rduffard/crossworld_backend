@@ -321,11 +321,10 @@ test("Squash work persists with membership, graph integrity, history and convent
     await request(work, { user: member });
     await request(work, { method: "POST", body: { title: "Blocked write" }, status: 409 });
     await request(work, { method: "POST", body: { title: "Blocked defect", type: "bug" }, status: 409 });
-    await request(base, { method: "DELETE", body: { confirmName: "Wrong project name", confirmPermanentDeletion: true }, status: 400 });
+    await request(base, { method: "DELETE", body: { confirmation: "delete" }, status: 400 });
     await request(base + "/archive", { method: "PATCH", body: { archived: false } });
     await create({ title: "Restored project write" });
 
-    await request(base, { method: "DELETE", body: { confirmName: project.name, confirmPermanentDeletion: true }, status: 409 });
   });
 
   await t.test("Project slugs identify authorized destinations and deletion purges project-owned data", async () => {
@@ -348,8 +347,8 @@ test("Squash work persists with membership, graph integrity, history and convent
     const project = await create("Disposable with work", "disposable-with-work");
     const base = "/projects/" + project._id;
     const archive = archived => request(base + "/archive", { method: "PATCH", body: { archived } });
-    const remove = (confirmName, options) => request(base, {
-      method: "DELETE", body: { confirmName, confirmPermanentDeletion: true }, ...options,
+    const remove = (confirmation, options) => request(base, {
+      method: "DELETE", body: { confirmation }, ...options,
     });
     assert.equal(project.icon, "rocket");
     assert.equal(project.color, "#7766bb");
@@ -362,6 +361,9 @@ test("Squash work persists with membership, graph integrity, history and convent
     await request(base + "/members", { method: "POST", body: { email: member.email, role: "worker" } });
     await request(base, { user: member, method: "PATCH", body: { slug: "forbidden-change" }, status: 403 });
     const item = await request(base + "/work", { method: "POST", body: { title: "Disposable ticket" }, status: 201 });
+    await request(base + "/work/" + item.id + "/comments", {
+      method: "POST", body: { text: "Disposable comment" }, user: member, status: 201,
+    });
     const form = new FormData();
     form.append("file", new Blob(["disposable attachment"]), "blob.txt");
     await request(base + "/work/" + item.id + "/attachments", { method: "POST", body: form, status: 201 });
@@ -382,18 +384,29 @@ test("Squash work persists with membership, graph integrity, history and convent
     await request(bySlug(project.slug), { status: 404 });
     assert.equal((await request(bySlug(changedSlug), { user: member })).role, "worker");
     assert.equal((await request(base + "/work/" + item.id, { user: member })).number, item.number);
-    await remove(updated.name, { status: 409 });
     assert.ok((await archive(true)).archivedAt);
     assert.ok((await request(bySlug(changedSlug))).archivedAt);
     await create("Slug remains reserved while archived", changedSlug, { status: 409 });
     assert.equal((await archive(false)).archivedAt, undefined);
-    await archive(true);
-    await remove(updated.name, { user: member, status: 403 });
-    await remove("incorrect name", { status: 400 });
-    await request(base, { method: "DELETE", body: { confirmName: updated.name }, status: 400 });
-    assert.equal((await request(base + "/work/" + item.id)).number, item.number);
-    await remove(updated.name, { status: 204, raw: true });
+    await request(base + "/visibility", { method: "PATCH", body: { visibility: "public", confirmed: true } });
+    await request(base + "/demo", { method: "PATCH", body: { itemIds: [item.id], confirmed: true } });
+    assert.equal((await request(base + "/public", { user: null })).demo[0].title, "Disposable ticket");
+    assert.ok((await request("/projects/demos", { user: null })).some(entry => entry.id === project._id));
+    await remove("DELETE", { user: null, status: 401 });
+    await remove("DELETE", { user: outsider, status: 404 });
+    await remove("DELETE", { user: member, status: 403 });
+    await remove("delete", { status: 400 });
+    await remove("DELETE ", { status: 400 });
+    await request(base, { method: "DELETE", status: 400 });
+    const before = await request(base + "/work/" + item.id);
+    assert.equal(before.comments[0].text, "Disposable comment");
+    assert.equal(before.attachments.length, 1);
+    const unrelatedBefore = await request(root + "/" + second.id, { user: member });
+    await remove("DELETE", { status: 204, raw: true });
     await request(base, { status: 404 });
+    await request(base + "/members", { status: 404 });
+    await request(base + "/public", { user: null, status: 404 });
+    assert.ok((await request("/projects/demos", { user: null })).every(entry => entry.id !== project._id));
     await request(bySlug(changedSlug), { status: 404 });
     await request("/projects/invitations/accept", { method: "POST", body: { token: invite.token }, user: outsider, status: 404 });
     assert.deepEqual(await availability(changedSlug), { available: true });
@@ -402,6 +415,8 @@ test("Squash work persists with membership, graph integrity, history and convent
     assert.equal(await Graph.exists({ _id: project._id }), null);
     assert.equal(await Attachment.exists({ projectId: project._id }), null);
     assert.equal(await Invitation.exists({ projectId: project._id }), null);
+    assert.deepEqual(await request(root + "/" + second.id, { user: member }), unrelatedBefore);
+    assert.equal(await User.countDocuments({ _id: { $in: [owner._id, member._id, outsider._id] } }), 3);
   });
 
   await t.test("Invite acceptance and ticket evidence honor project boundaries", async () => {

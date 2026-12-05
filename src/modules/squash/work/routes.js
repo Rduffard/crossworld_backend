@@ -444,27 +444,23 @@ router.post("/:id/attachments", (req, res, next) => {
 }, async (req, res) => {
   if (!req.file) throw new BadRequestError("Choose a file");
   const id = randomUUID();
-  const graph = await Graph.findById(req.project._id).lean();
-  ensureActive(findItem(graph?.items || [], req.params.id));
   const entry = event(req, "attached");
   const record = {
     id, name: req.file.originalname.slice(0, 200), size: req.file.size,
     authorId: entry.actorId, createdAt: entry.at,
   };
-  await Attachment.create({
-    _id: id, projectId: req.project._id, itemId: req.params.id, content: req.file.buffer,
-  });
-  try {
+  await projectTransaction(req, async (session, project, role) => {
+    permit(role, "evidence");
     await mutate(req, items => {
       const item = ensureActive(findItem(items, req.params.id));
       item.attachments.push(record);
       item.activity.push({ ...entry, attachmentId: id });
       item.updatedAt = entry.at;
-    });
-  } catch (error) {
-    await Attachment.deleteOne({ _id: id }).catch(() => {});
-    throw error;
-  }
+    }, undefined, session);
+    await Attachment.create([{
+      _id: id, projectId: project._id, itemId: req.params.id, content: req.file.buffer,
+    }], { session });
+  });
   res.status(201).send(record);
 });
 

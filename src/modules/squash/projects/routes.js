@@ -19,9 +19,9 @@ const {
 } = require("./controller");
 
 
-const { updateArchive, deleteArchivedProject } = require("./lifecycle");
+const { updateArchive, deleteProject } = require("./lifecycle");
 router.patch("/:projectId/archive", auth, updateArchive);
-router.delete("/:projectId", auth, deleteArchivedProject);
+router.delete("/:projectId", auth, deleteProject);
 
 const invitations = require("./invitations");
 router.post("/invitations/accept", auth, invitations.accept);
