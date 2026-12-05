@@ -29,22 +29,16 @@ async function updateArchive(req, res) {
 
 async function deleteArchivedProject(req, res) {
   const { project } = await access(req.params.projectId, req.user._id, "administer");
-  if (req.body?.confirmName !== project.name) throw new BadRequestError("Enter the exact project name to confirm permanent deletion.");
+  if (req.body?.confirmPermanentDeletion !== true || req.body.confirmName !== project.name) {
+    throw new BadRequestError("Confirm permanent deletion and enter the exact project name.");
+  }
   await Project.db.transaction(async session => {
-    const filter = { _id: project._id, owner: req.user._id, name: req.body.confirmName };
-    const current = await Project.findOneAndUpdate(filter, { $inc: { verificationFence: 1 } },
-      { session, timestamps: false }).lean();
-    if (!current?.archivedAt) throw new ConflictError("Archive this project before requesting permanent deletion.");
-    const graph = await Graph.findById(project._id).session(session).lean();
-    const prior = current.accessHistory.some(entry => !["archive", "restore"].includes(entry.action));
-    if (current.visibility === "public" || current.members.some(member => String(member) !== String(current.owner)) ||
-        prior || graph?.items.length ||
-        await Invitation.exists({ projectId: project._id }).session(session) ||
-        await Attachment.exists({ projectId: project._id }).session(session)) {
-      throw new ConflictError("Permanent deletion is available for empty private projects without work, members or evidence history. Keep this project archived.");
-    }
+    const filter = { _id: project._id, owner: req.user._id, name: req.body.confirmName, archivedAt: { $type: "date" } };
+    const deleted = await Project.deleteOne(filter).session(session);
+    if (!deleted.deletedCount) throw new ConflictError("The project must be archived and the confirmation must match its current name.");
     await Graph.deleteOne({ _id: project._id }).session(session);
-    await Project.deleteOne(filter).session(session);
+    await Invitation.deleteMany({ projectId: project._id }).session(session);
+    await Attachment.deleteMany({ projectId: project._id }).session(session);
   });
   res.sendStatus(204);
 }

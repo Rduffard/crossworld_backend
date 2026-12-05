@@ -9,26 +9,34 @@ cd "$root"
 files=(src node_modules package.json package-lock.json)
 squash_migration=src/modules/squash/migrate-consolidation.cjs
 squash_backup_ref="$stage/squash-backup.path"
+squash_slug_migration=src/modules/squash/migrate-project-slugs.cjs
+squash_slug_backup_ref="$stage/squash-slug-backup.path"
 
 health() {
   [[ "$(curl -fsS --max-time 3 http://127.0.0.1:3001/healthz)" == OK ]]
 }
 
-restore() {
-  echo 'Restoring previous backend files and PM2 process.' >&2
-  pm2 stop crossworld_backend
-  if [[ -s "$squash_backup_ref" ]]; then
+restore_squash() {
+  local script="$1" backup_ref="$2"
+  if [[ -s "$backup_ref" ]]; then
     local backup migration
-    backup="$(< "$squash_backup_ref")"
+    backup="$(< "$backup_ref")"
     if [[ -s "$backup" ]]; then
-      migration="$stage/$squash_migration"
-      if [[ ! -f "$migration" ]]; then migration="$root/$squash_migration"; fi
+      migration="$stage/$script"
+      if [[ ! -f "$migration" ]]; then migration="$root/$script"; fi
       if ! NODE_PATH="$stage/node_modules:$root/node_modules" NODE_ENV=production node "$migration" --rollback "$backup"; then
         echo 'Squash data recovery requires inspection. The database backup and staged runtime were retained.' >&2
         return 1
       fi
     fi
   fi
+}
+
+restore() {
+  echo 'Restoring previous backend files and PM2 process.' >&2
+  pm2 stop crossworld_backend
+  restore_squash "$squash_slug_migration" "$squash_slug_backup_ref" || return 1
+  restore_squash "$squash_migration" "$squash_backup_ref" || return 1
   for file in "${files[@]}"; do
     if [[ -e "$stage/previous/$file" ]]; then
       if [[ -e "$file" ]]; then mv "$file" "$stage/failed-$file"; fi
@@ -68,6 +76,12 @@ case "$action" in
       backup_dir="$(mktemp -d "$HOME/.squash-migration-backups/cutover.XXXXXXXX")"
       printf '%s\n' "$backup_dir/before.ejson" > "$squash_backup_ref"
       NODE_ENV=production node "$stage/$squash_migration" --apply "$backup_dir/before.ejson"
+    fi
+    if [[ -f "$stage/$squash_slug_migration" && ! -f "$squash_slug_migration" ]]; then
+      install -d -m 700 "$HOME/.squash-migration-backups"
+      backup_dir="$(mktemp -d "$HOME/.squash-migration-backups/project-slugs.XXXXXXXX")"
+      printf '%s\n' "$backup_dir/before.ejson" > "$squash_slug_backup_ref"
+      NODE_ENV=production node "$stage/$squash_slug_migration" --apply "$backup_dir/before.ejson"
     fi
     for file in "${files[@]}"; do
       mv "$file" "$stage/previous/$file"

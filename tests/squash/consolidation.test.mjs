@@ -13,6 +13,7 @@ import { startTestMongo } from "../support/mongo-fixture.mjs";
 const require = createRequire(import.meta.url);
 const { MongoClient, ObjectId, BSON } = require("mongoose").mongo;
 const migration = fileURLToPath(new URL("../../src/modules/squash/migrate-consolidation.cjs", import.meta.url));
+const slugMigration = fileURLToPath(new URL("../../src/modules/squash/migrate-project-slugs.cjs", import.meta.url));
 
 test("Consolidation migrates the ticket graph and published snapshot atomically and restores both", async t => {
   const { uri } = await startTestMongo(t);
@@ -113,4 +114,41 @@ test("Consolidation migrates the ticket graph and published snapshot atomically 
   await assert.rejects(execute("--apply", join(resources, "unexpected.ejson")),
     error => error.stderr.includes("remove an existing sprint membership"));
   assert.equal((await graphs.findOne({ _id: projectId })).revision, 6);
+});
+
+test("Project slug backfill is collision-safe, preserves project data, and can roll back", async t => {
+  const { uri } = await startTestMongo(t);
+  const client = await new MongoClient(uri).connect();
+  const projects = client.db().collection("squash_projects");
+  const resources = await mkdtemp(join(tmpdir(), "squash-slug-test-"));
+  t.after(() => client.close());
+  t.after(() => rm(resources, { recursive: true, force: true }));
+  const execute = (...args) => promisify(execFile)(process.execPath, [slugMigration, ...args], {
+    env: { ...process.env, DB_URI: uri, NODE_ENV: "test" }, timeout: 20000, windowsHide: true,
+  });
+  const run = async (...args) => JSON.parse((await execute(...args)).stdout.trim());
+  const backup = join(resources, "prior-slugs.ejson");
+  const owner = new ObjectId();
+  const starting = [
+    { _id: new ObjectId(), name: "Squäsh", owner, members: [owner] },
+    { _id: new ObjectId(), name: "Squash", owner, members: [owner], archivedAt: new Date() },
+    { _id: new ObjectId(), name: "Already named", owner, members: [owner], slug: "squash-2" },
+  ];
+  const readProjects = () => projects.find().sort({ _id: 1 }).toArray();
+  await projects.insertMany(starting);
+  assert.deepEqual(await run(), { mode: "inspect", projects: 2 });
+  assert.deepEqual(await readProjects(), starting);
+  assert.deepEqual(await run("--apply", backup), { mode: "--apply", projects: 2 });
+  const migrated = starting.map((project, index) => ({ ...project, slug: ["squash", "squash-3", "squash-2"][index] }));
+  assert.deepEqual(await readProjects(), migrated);
+  assert.deepEqual(await run("--apply", backup), { mode: "--apply", projects: 0 });
+  const snapshot = BSON.EJSON.parse(await readFile(backup, "utf8"));
+  assert.deepEqual(snapshot.changes, [{ id: starting[0]._id, slug: "squash" }, { id: starting[1]._id, slug: "squash-3" }]);
+
+  await projects.updateOne({ _id: starting[1]._id }, { $set: { slug: "owner-edited" } });
+  await assert.rejects(execute("--rollback", backup), error => error.stderr.includes("Project slug changed"));
+  assert.equal((await projects.findOne({ _id: starting[0]._id })).slug, "squash");
+  await projects.updateOne({ _id: starting[1]._id }, { $set: { slug: "squash-3" } });
+  assert.deepEqual(await run("--rollback", backup), { mode: "--rollback", projects: 2 });
+  assert.deepEqual(await readProjects(), starting);
 });

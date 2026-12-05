@@ -49,8 +49,8 @@ async function access(projectId, actor, action = "read", unavailable = "Project 
 
 function expose(project, actor) {
   const role = roleFor(project, actor);
-  const { _id, name, description, repoFullName, owner, members, createdAt, updatedAt, publicSummary } = project;
-  return { _id, name, description, repoFullName, owner, members, createdAt, updatedAt,
+  const { _id, name, description, slug, icon, color, repoFullName, owner, members, createdAt, updatedAt, publicSummary } = project;
+  return { _id, name, description, slug, icon, color, repoFullName, owner, members, createdAt, updatedAt,
     role, ...(project.archivedAt && { archivedAt: project.archivedAt }),
     ...(role === "owner" && project.publicDemo && { demoItemIds: project.publicDemo.itemIds }), visibility: project.visibility || "private", publicSummary: publicSummary || "" };
 }

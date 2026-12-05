@@ -4,14 +4,18 @@ const auth = require("../../../core/middleware/auth");
 const {
   validateCreateProject,
   validateProjectIdParam,
-  validateUpdateProject, // ✅
+  validateUpdateProject,
+  validateProjectSlugParam,
+  validateSlugQuery,
 } = require("./validators");
 
 const {
   getProjects,
   createProject,
   getProjectById,
-  updateProject, // ✅
+  updateProject,
+  getProjectBySlug,
+  getSlugAvailability,
 } = require("./controller");
 
 
@@ -40,10 +44,11 @@ router.patch("/:projectId/visibility", auth, membership.visibility);
 
 router.get("/", auth, getProjects);
 router.post("/", auth, validateCreateProject, createProject);
+router.get("/slug-availability", auth, validateSlugQuery, getSlugAvailability);
+router.get("/by-slug/:slug", auth, validateProjectSlugParam, getProjectBySlug);
 
 router.get("/:projectId", auth, validateProjectIdParam, getProjectById);
 
-// NEW
 router.patch(
   "/:projectId",
   auth,

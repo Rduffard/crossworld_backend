@@ -1,4 +1,5 @@
 const mongoose = require("mongoose");
+const { maxSlugLength, slugPattern, iconPattern, colorPattern } = require("./slug");
 
 const projectSchema = new mongoose.Schema(
   {
@@ -16,6 +17,10 @@ const projectSchema = new mongoose.Schema(
       maxlength: 1000,
       trim: true,
     },
+
+    slug: { type: String, required: true, maxlength: maxSlugLength, match: slugPattern },
+    icon: { type: String, validate: value => value === "" || iconPattern.test(value) },
+    color: { type: String, validate: value => value === "" || colorPattern.test(value) },
 
     // NEW — optional GitHub repo in format "owner/repo"
     repoFullName: {
@@ -57,5 +62,7 @@ const projectSchema = new mongoose.Schema(
   },
   { timestamps: true }
 );
+
+projectSchema.index({ slug: 1 }, { unique: true, partialFilterExpression: { slug: { $type: "string" } } });
 
 module.exports = mongoose.model("squash_project", projectSchema);
